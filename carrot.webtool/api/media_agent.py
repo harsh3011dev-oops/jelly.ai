@@ -20,6 +20,7 @@ from api.voice_video import (
     VoiceVideoService,
     detect_video_intent,
     detect_video_stop_intent,
+    extract_wake_command,
     is_safe_media_url,
 )
 
@@ -60,7 +61,7 @@ MEDIA_COMMANDS_CATALOG = (
     "- Stop / Pause: 'stop', 'stop video', 'stop the video', 'stop music', 'pause', 'band karo', 'roko'.\n"
     "- Now Playing: 'what is playing', 'which song is playing'.\n"
     "- Help: 'what commands do you have', 'what can you play'.\n"
-    "During active video or music playback, Jelly ignores background lyrics/dialogue and only listens for Stop/Pause."
+    "During active video or music playback, Jelly ignores background lyrics/dialogue and only listens for 'Jelly please stop video' (or 'Jelly stop music')."
 )
 
 _MUSIC_STRIP_WORDS_RE = re.compile(
@@ -201,6 +202,34 @@ class MediaAgent:
             )
         )
 
+    def detect_wake_stop(self, text: str) -> bool:
+        """
+        Strict stop check for active video/music playback:
+        requires the wake word ('Jelly') PLUS a stop/pause command
+        (e.g. 'Jelly please stop video', 'Jelly stop the video', 'Jelly stop music').
+        Prevents song lyrics or movie dialogue saying 'stop' from interrupting playback.
+        """
+        raw = (text or "").strip()
+        if not raw:
+            return False
+        has_wake, stripped = extract_wake_command(raw)
+        if not has_wake:
+            return False
+        if self.detect_stop(stripped):
+            return True
+        return bool(
+            re.search(
+                r"\b(?:stop|pause|close|cancel|end|quit|band\s+karo|roko)\b",
+                stripped,
+                re.IGNORECASE,
+            )
+            and re.search(
+                r"\b(?:video|music|song|track|audio|stream|playback|playing|gaana|gana|it|this|that)\b",
+                stripped,
+                re.IGNORECASE,
+            )
+        )
+
     def stop_all(self) -> Tuple[int, str]:
         stopped = self.voice.stop_active_video()
         prev_type = self.clear_state()
@@ -228,7 +257,7 @@ class MediaAgent:
             return False
 
         ua = (http_headers or {}).get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-        acmd = [ffmpeg, "-loglevel", "error", "-fflags", "+nobuffer", "-re"]
+        acmd = [ffmpeg, "-loglevel", "error", "-re"]
         acmd += self.voice._ffmpeg_input_args(aud_src, user_agent=ua)
         acmd += ["-i", aud_src, "-t", str(max_seconds), "-vn", "-f", "wav", "-ac", "1", "-ar", "22050", "pipe:1"]
 

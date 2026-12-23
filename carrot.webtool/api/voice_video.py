@@ -194,10 +194,10 @@ def split_ready_tts_chunks(buf: str, min_sentence_chars: int = 18, clause_flush_
     return ready, rem
 
 
-NEXT_QUESTION_PROMPT = "Say Jelly whenever you need me."
+NEXT_QUESTION_PROMPT = "Ask your next query."
 WAKE_PROMPT = "Yes, how can I help?"
-VIDEO_STOPPED_PROMPT = "Video stopped. Say Jelly whenever you need me."
-MUSIC_STOPPED_PROMPT = "Music stopped. Say Jelly whenever you need me."
+VIDEO_STOPPED_PROMPT = "Video stopped. Tell your next query."
+MUSIC_STOPPED_PROMPT = "Music stopped. Tell your next query."
 GENERIC_ERROR_PROMPT = "Sorry, something went wrong. Please try again."
 
 _STT_NOISE_PHRASES = {
@@ -208,7 +208,7 @@ _STT_NOISE_PHRASES = {
 
 
 _CAMPUS_WHISPER_PROMPT = (
-    "Jelly, hey jelly, stop the video, stop this video, stop video, stop playing, "
+    "Jelly, please stop video, Jelly stop video, Jelly please stop the video, stop the video, "
     "PIET, Panipat Institute of Engineering and Technology, Samalkha, Kurukshetra University, "
     "BTech, CSE, AIML, HOD, Chairman Hari Om Tayal, Rakesh Tayal, Shubham Tayal, "
     "CSK, Chennai Super Kings, IPL."
@@ -729,7 +729,7 @@ class VoiceVideoService:
             aud_src = audio_url or media_url
             player = shutil.which("pw-play") or shutil.which("paplay") or shutil.which("aplay")
             if player and is_safe_media_url(aud_src):
-                acmd = [ffmpeg, "-loglevel", "error", "-fflags", "+nobuffer", "-re"]
+                acmd = [ffmpeg, "-loglevel", "error", "-re"]
                 acmd += self._ffmpeg_input_args(aud_src, user_agent=ua)
                 if start_pos > 0:
                     acmd += ["-ss", str(start_pos)]

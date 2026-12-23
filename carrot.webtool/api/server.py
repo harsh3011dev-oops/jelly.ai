@@ -306,8 +306,9 @@ def create_app(
                 return
 
             # Server-side protection: whenever ANY video or music is actively playing on Pi,
-            # ignore song lyrics / video dialogue / self-hearing and ONLY accept Stop/Pause.
-            if (during_video or media.is_playing()) and not media.detect_stop(transcript):
+            # ignore song lyrics / video dialogue / bare 'stop' and ONLY stop on the explicit
+            # wake-guarded line (e.g. "Jelly please stop video").
+            if (during_video or media.is_playing()) and not media.detect_wake_stop(transcript):
                 yield json.dumps({"event": "transcript", "text": transcript}) + "\n"
                 yield json.dumps({"event": "done", "route": "VIDEO_CONTINUE", "answer": ""}) + "\n"
                 return
@@ -316,8 +317,9 @@ def create_app(
             has_wake, stripped_cmd = extract_wake_command(transcript)
             now = time.time()
 
-            # Stop commands always work (even mid-video/music)
-            if media.detect_stop(stripped_cmd if has_wake else transcript):
+            # Stop commands (wake-guarded during active playback, direct when idle)
+            is_stop_cmd = media.detect_wake_stop(transcript) if (during_video or media.is_playing()) else media.detect_stop(stripped_cmd if has_wake else transcript)
+            if is_stop_cmd:
                 _, stop_reply = media.stop_all()
                 app.state.wake_active_until = now + _wake_window_sec()
                 yield json.dumps({"event": "transcript", "text": transcript}) + "\n"
@@ -336,7 +338,7 @@ def create_app(
                     }) + "\n"
                     if started is not None:
                         vv._cleanup_playback(started[0], started[1])
-                yield json.dumps({"event": "ready", "text": "SAY JELLY"}) + "\n"
+                yield json.dumps({"event": "ready", "text": "TELL NEXT QUERY"}) + "\n"
                 yield json.dumps({"event": "done", "route": "VIDEO_STOP", "answer": stop_reply}) + "\n"
                 return
 
