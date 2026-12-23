@@ -841,11 +841,11 @@ class VoiceVideoService:
 
         segments, _ = self._whisper_model.transcribe(
             audio_f32,
-            beam_size=2,
+            beam_size=1,
             language="en",
             initial_prompt=_CAMPUS_WHISPER_PROMPT,
             vad_filter=True,
-            vad_parameters={"min_speech_duration_ms": 200, "min_silence_duration_ms": 450, "threshold": 0.50},
+            vad_parameters={"min_speech_duration_ms": 180, "min_silence_duration_ms": 350, "threshold": 0.48},
             condition_on_previous_text=False,
         )
         kept = []

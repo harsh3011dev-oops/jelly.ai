@@ -37,9 +37,15 @@ MEDIA_STATUS_RE = re.compile(
     re.IGNORECASE,
 )
 
+MEDIA_CAPABILITY_RE = re.compile(
+    r"^\s*(?:can|could|do|will|would)\s+you\s+(?:play|stream|show|open)\s+(?:a\s+|any\s+|some\s+)?(?:music|songs?|videos?|movies?|clips?|youtube)\s*\??\s*$",
+    re.IGNORECASE,
+)
+
 _MUSIC_STRIP_WORDS_RE = re.compile(
-    r"\b(?:please|can you|could you|jelly|play|listen|to|stream|start|put|on|me|a|an|the|"
-    r"music|song|songs|track|audio|gaana|gana|some|bajao|baja|sunao|suna|chala|chalao|do|karo)\b",
+    r"\b(?:please|can|could|would|will|want|like|give|let|us|you|your|for|me|my|some|any|something|good|nice|"
+    r"jelly|hey|hi|ok|okay|play|listen|to|stream|start|put|on|a|an|the|it|this|that|"
+    r"music|song|songs|track|audio|gaana|gana|bajao|baja|sunao|suna|chala|chalao|do|karo)\b",
     re.IGNORECASE,
 )
 
@@ -77,7 +83,9 @@ def detect_music_intent(message: str) -> Tuple[bool, Optional[str]]:
         return False, None
     cleaned = _MUSIC_STRIP_WORDS_RE.sub(" ", text)
     topic = re.sub(r"\s+", " ", cleaned).strip(" ?.!:,")
-    return True, (topic or "relaxing instrumental music")
+    if len(topic) < 3:
+        topic = "relaxing instrumental music"
+    return True, topic
 
 
 def detect_media_status_intent(message: str) -> bool:
@@ -85,7 +93,7 @@ def detect_media_status_intent(message: str) -> bool:
 
 
 _MEDIA_HINT_RE = re.compile(
-    r"\b(?:bored|mood|vibe|vibes|chill|lofi|lo-fi|relax(?:ing)?|study(?:ing)?|workout|party|"
+    r"\b(?:play|song|songs|music|video|videos|movie|clip|youtube|bored|mood|vibe|vibes|chill|lofi|lo-fi|relax(?:ing)?|study(?:ing)?|workout|party|"
     r"sleep|ambient|background|tutorial|documentary|trailer|podcast|playlist|radio|"
     r"watch|listen|hear|stream|turn\s+(?:it|that|this)\s+off|shut\s+(?:it|that|this)\s+off|"
     r"be\s+quiet|silence|dekhna|sunna|bajao|baja|gaana|gana|chala(?:o|na)?|roko|band)\b",
@@ -249,6 +257,14 @@ class MediaAgent:
                 route="VIDEO_STOP",
                 answer=reply,
                 action={"type": "stop_media", "processes_stopped": stopped},
+            )
+
+        if MEDIA_CAPABILITY_RE.search(text):
+            return MediaActionResult(
+                handled=True,
+                route="MEDIA_CAPABILITY",
+                answer="Yes! I can play music on the speaker and stream videos on my screen. Just say Jelly, play a song, or play a video.",
+                action={"type": "capability"},
             )
 
         if detect_media_status_intent(text):

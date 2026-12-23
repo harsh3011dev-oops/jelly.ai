@@ -115,6 +115,17 @@ def create_app(
     app.state.wake_active_until = 0.0
     app.state.orch_lock = _threading.Lock()
 
+    def _prewarm_prompts() -> None:
+        vv_bg = app.state.voice_service
+        for p in (WAKE_PROMPT, NEXT_QUESTION_PROMPT, VIDEO_STOPPED_PROMPT):
+            try:
+                vv_bg.get_cached_prompt_audio(p, fps=12)
+            except Exception:
+                pass
+
+    if os.getenv("JELLY_PREWARM_TTS", "true").strip().lower() in ("1", "true", "yes"):
+        _threading.Thread(target=_prewarm_prompts, daemon=True).start()
+
     def get_orch() -> NovaOrchestrator:
         if app.state.orchestrator is None:
             app.state.orchestrator = NovaOrchestrator()
