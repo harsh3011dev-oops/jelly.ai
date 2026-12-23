@@ -40,6 +40,14 @@ AUTHORITATIVE_DOMAINS = {
     "nvidia.com": 14.0,
     "thehindu.com": 10.0,
     "indianexpress.com": 10.0,
+    "livemint.com": 10.0,
+    "ndtv.com": 10.0,
+    "hindustantimes.com": 10.0,
+    "timesofindia.indiatimes.com": 10.0,
+    "outlookindia.com": 9.0,
+    "aninews.in": 9.0,
+    "cricbuzz.com": 12.0,
+    "sportingnews.com": 10.0,
     "crictracker.com": 9.0,
 }
 
@@ -62,6 +70,15 @@ COMMON_ACRONYMS = {
     "os": "operating system",
     "ai": "artificial intelligence",
     "ml": "machine learning",
+    "csk": "chennai super kings",
+    "rcb": "royal challengers bengaluru",
+    "mi": "mumbai indians",
+    "gt": "gujarat titans",
+    "kkr": "kolkata knight riders",
+    "srh": "sunrisers hyderabad",
+    "ipl": "indian premier league",
+    "pm": "prime minister",
+    "cm": "chief minister",
 }
 
 
@@ -79,7 +96,7 @@ def evaluate_relevance(query: str, doc: ExtractedDocument) -> float:
         "which", "what", "who", "when", "where", "how", "tell", "me", "is", "was",
         "the", "in", "of", "a", "an", "for", "to", "and", "exact", "maximum", "did",
         "it", "does", "can", "you", "find", "official", "announcement", "component",
-        "today", "todays", "now", "currently",
+        "today", "todays", "now", "currently", "latest", "news", "headlines", "breaking",
     }
     query_tokens = [w for w in re.findall(r"\b[a-zA-Z0-9\-]+\b", query_lower) if w not in stopwords and len(w) > 1]
 
@@ -218,6 +235,11 @@ def evaluate_sufficiency(query: str, doc: ExtractedDocument, requested_attr: Opt
     if re.search(r"\b(weather|wheather|forecast|humidity|temperature)\b", query.lower()):
         if re.search(r"(°\s*[cf]|\bdegrees?\b|\bhumidity\b|\bwind\b|\bforecast\b)", text_lower):
             return True, 90.0, "Document contains live weather and temperature measurements."
+
+    # 8. News headline / current event / appointment summaries (concise wire snippets are often 15-40 words)
+    if re.search(r"\b(latest\s+news|news\s+in|headlines?|breaking\s+news|today'?s?\s+news|new\s+(?:head\s+)?coach|appointed|current\s+(?:coach|captain|ceo|minister))\b", query.lower()):
+        if doc.word_count >= 12:
+            return True, 80.0, "Document contains concise current news/headline coverage."
 
     # Default general sufficiency heuristic based on substantive word count
     if doc.word_count >= 50:

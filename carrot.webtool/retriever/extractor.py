@@ -68,6 +68,55 @@ class WebContentExtractor:
                     is_success=True,
                 )
 
+            # -0.5. Google News RSS wrapper URLs are JS redirects — keep rich title/snippet immediately (0ms)
+            if "news.google.com/rss/articles/" in url:
+                combined_rss = (search_item.snippet or "").strip()
+                if len(combined_rss) < len(search_item.title or ""):
+                    combined_rss = f"{search_item.title}. {combined_rss}".strip()
+                return ExtractedDocument(
+                    source_index=search_item.source_index,
+                    title=search_item.title,
+                    url=url,
+                    clean_text=combined_rss,
+                    published_date=getattr(search_item, "published_at", None),
+                    word_count=len(combined_rss.split()),
+                    is_success=True,
+                )
+
+            # -0.25. Wikipedia articles -> MediaWiki Action API plain-text intro (no infobox table junk, no 403!)
+            if "en.wikipedia.org/wiki/" in url:
+                import json as _json
+                import urllib.parse as _up
+                import urllib.request as _ur
+                try:
+                    slug = url.split("/wiki/", 1)[1].split("#", 1)[0].split("?", 1)[0]
+                    title_param = _up.unquote(slug).replace("_", " ")
+                    api_url = (
+                        "https://en.wikipedia.org/w/api.php?action=query&prop=extracts|info"
+                        "&exintro=1&explaintext=1&inprop=url&redirects=1&format=json&titles="
+                        + _up.quote(title_param)
+                    )
+                    wreq = _ur.Request(api_url, headers={"User-Agent": "PIET-Jelly-CampusAssistant/1.0 (https://www.piet.co.in; local-rag)"})
+                    with _ur.urlopen(wreq, timeout=3.0) as wresp:
+                        wdata = _json.loads(wresp.read().decode("utf-8", errors="ignore"))
+                    pages = (wdata.get("query") or {}).get("pages") or {}
+                    page = next(iter(pages.values()), {}) if isinstance(pages, dict) else {}
+                    extract = (page.get("extract") or "").strip()
+                    if len(extract) >= 60:
+                        if len(extract) > self.max_chars_per_page:
+                            extract = extract[: self.max_chars_per_page].rsplit(" ", 1)[0]
+                        return ExtractedDocument(
+                            source_index=search_item.source_index,
+                            title=f"{page.get('title') or search_item.title}",
+                            url=page.get("fullurl") or url,
+                            clean_text=extract,
+                            published_date=getattr(search_item, "published_at", None),
+                            word_count=len(extract.split()),
+                            is_success=True,
+                        )
+                except Exception:
+                    pass
+
             # 0. If DuckDuckGo redirect URL, resolve to final real destination URL fast (no retries)
             fast_sess = _make_fast_session()
             if "duckduckgo.com/go/v1" in url:

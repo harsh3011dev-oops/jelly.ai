@@ -66,6 +66,34 @@ class SearchProvider(ABC):
         pass
 
 
+_FRESH_NEWS_RE = re.compile(
+    r"\b(news|headlines?|current\s+affairs|breaking|today'?s?|yesterday'?s?|live\s+updates?|recent(?:ly)?|"
+    r"latest|appointed|appointment|election|released|launched|update|"
+    r"new\s+(?:head\s+)?(?:coach|captain|mentor|ceo|minister|president|manager|chairman|owner|signing|player)|"
+    r"current\s+(?:head\s+)?(?:coach|captain|mentor|ceo|minister|president|manager|chairman)|"
+    r"who\s+is\s+(?:the\s+)?(?:new|current))\b",
+    re.IGNORECASE,
+)
+
+
+def is_fresh_or_news_query(query: str) -> bool:
+    """Return True for queries needing recent news/live web results rather than evergreen Wikipedia pages."""
+    return bool(_FRESH_NEWS_RE.search(query or ""))
+
+
+def strip_search_filler(query: str) -> str:
+    """Strip conversational question framing so DDG/News return crisp results instead of 'No results found'."""
+    q = (query or "").strip()
+    q = re.sub(
+        r"^(?:can\s+you\s+(?:please\s+)?|could\s+you\s+(?:please\s+)?|please\s+)?(?:tell\s+me\s+(?:about\s+)?|who\s+(?:is|was|are)(?:\s+the)?|what\s+(?:is|was|are)(?:\s+the)?|give\s+me(?:\s+the)?)\s+",
+        "",
+        q,
+        flags=re.IGNORECASE,
+    )
+    q = re.sub(r"[?!]+$", "", q).strip()
+    return re.sub(r"\s+", " ", q) or (query or "").strip()
+
+
 class DuckDuckGoSearchProvider(SearchProvider):
     """Primary zero-key DuckDuckGo web search provider."""
 
@@ -109,45 +137,38 @@ class DuckDuckGoSearchProvider(SearchProvider):
                 from duckduckgo_search import DDGS
 
             results: List[SearchResult] = []
-            is_news_query = bool(
-                re.search(
-                    r"\b(news|headlines?|current\s+affairs|breaking|today'?s|yesterday'?s|live\s+updates?|recent)\b",
-                    query,
-                    re.IGNORECASE,
-                )
-            )
+            search_q = strip_search_filler(query)
+            is_news_query = is_fresh_or_news_query(query)
             order = ("news", "text") if is_news_query else ("text", "news")
 
-            def _run_ddg_mode(mode_name: str) -> List[dict]:
+            def _run_ddg_mode(mode_name: str, q_str: str) -> List[dict]:
                 with DDGS() as ddgs:
                     return list(
-                        ddgs.news(query, max_results=limit)
+                        ddgs.news(q_str, max_results=limit)
                         if mode_name == "news"
-                        else ddgs.text(query, max_results=limit)
+                        else ddgs.text(q_str, max_results=limit)
                     )
 
             for idx, mode in enumerate(order):
                 if results:
                     break
-                # Skip secondary DDG call on non-news queries if primary already timed out/failed
-                if idx > 0 and not is_news_query:
-                    break
+                timed_out = False
                 executor = ThreadPoolExecutor(max_workers=1)
                 try:
-                    fut = executor.submit(_run_ddg_mode, mode)
+                    fut = executor.submit(_run_ddg_mode, mode, search_q)
                     raw_items = fut.result(timeout=4.5)
                 except FuturesTimeoutError:
-                    logger.warning(f"DDG {mode} query timed out after 4.5s for '{query}'")
+                    timed_out = True
+                    logger.warning(f"DDG {mode} query timed out after 4.5s for '{search_q}'")
                     raw_items = []
-                    if idx == 0 and not is_news_query:
-                        executor.shutdown(wait=False, cancel_futures=True)
-                        break
                 except Exception as e:
                     logger.warning(f"DDG {mode} query error: {e}")
                     raw_items = []
                 finally:
                     executor.shutdown(wait=False, cancel_futures=True)
                 self._collect_items(raw_items, results, limit, self.provider_name)
+                if timed_out and not is_news_query:
+                    break
 
             return results
 
@@ -167,8 +188,9 @@ class GoogleNewsRSSSearchProvider(SearchProvider):
         return "google_news_rss"
 
     def search(self, query: str, limit: int = 5) -> List[SearchResult]:
-        encoded_query = urllib.parse.quote_plus(query)
-        rss_url = f"https://news.google.com/rss/search?q={encoded_query}&hl=en-US&gl=US&ceid=US:en"
+        search_q = strip_search_filler(query)
+        encoded_query = urllib.parse.quote_plus(search_q)
+        rss_url = f"https://news.google.com/rss/search?q={encoded_query}&hl=en-IN&gl=IN&ceid=IN:en"
 
         headers = {
             "User-Agent": (
@@ -384,15 +406,27 @@ class WikipediaSearchProvider(SearchProvider):
                 data = json.loads(resp.read().decode("utf-8"))
 
             hits = data.get("query", {}).get("search", [])
+            q_core_toks = [
+                w for w in re.findall(r"[a-z0-9]{2,}", clean_q.lower())
+                if w not in {"the", "and", "for", "new", "who", "what", "how", "why", "head", "of", "in", "on", "to"}
+            ]
             results: List[SearchResult] = []
             for hit in hits[:limit]:
                 title = hit.get("title", "").strip()
                 if not title:
                     continue
-                slug = urllib.parse.quote(title.replace(" ", "_"))
-                page_url = f"https://en.wikipedia.org/wiki/{slug}"
                 raw_snip = re.sub(r"<[^>]+>", " ", hit.get("snippet", ""))
                 snippet = re.sub(r"\s+", " ", html.unescape(raw_snip)).strip()
+                # Reject completely off-topic Wikipedia hits (e.g. basketball coach on CSK cricket query)
+                if q_core_toks:
+                    t_low = title.lower()
+                    s_low = snippet.lower()
+                    title_hits = sum(1 for tok in q_core_toks if tok in t_low)
+                    body_hits = sum(1 for tok in q_core_toks if tok in s_low)
+                    if title_hits == 0 and body_hits < min(2, len(q_core_toks)):
+                        continue
+                slug = urllib.parse.quote(title.replace(" ", "_"))
+                page_url = f"https://en.wikipedia.org/wiki/{slug}"
 
                 # Fetch concise REST summary for top hit so even short responses are rich
                 if not results:

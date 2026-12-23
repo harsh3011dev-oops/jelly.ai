@@ -20,6 +20,7 @@ from retriever.search_providers import (
     MultiProviderSearchManager,
     OpenMeteoWeatherProvider,
     WikipediaSearchProvider,
+    is_fresh_or_news_query,
 )
 
 logger = logging.getLogger("nova.search")
@@ -42,6 +43,17 @@ class WebSearchEngine:
                 GoogleNewsRSSSearchProvider(),
             ],
         )
+        # Fresh/current/news queries fall back to Google News RSS BEFORE evergreen Wikipedia
+        self.news_manager = MultiProviderSearchManager(
+            primary_provider=DuckDuckGoSearchProvider(),
+            fallback_providers=[
+                GoogleNewsRSSSearchProvider(),
+                WikipediaSearchProvider(),
+            ],
+        )
+
+    def _pick_manager(self, query: str) -> MultiProviderSearchManager:
+        return self.news_manager if is_fresh_or_news_query(query) else self.manager
 
     def search(self, query: str, max_results: Optional[int] = None) -> List[SearchResult]:
         """Executes search with automatic fallback across providers."""
@@ -49,7 +61,7 @@ class WebSearchEngine:
         weather_res = self.weather_provider.search(query, limit=limit)
         if weather_res:
             return weather_res
-        return self.manager.search(query, limit=limit)
+        return self._pick_manager(query).search(query, limit=limit)
 
     def multi_search(self, queries: List[str], max_total_results: Optional[int] = None) -> List[SearchResult]:
         """Searches across multiple queries with URL deduplication and fallback."""
@@ -58,4 +70,5 @@ class WebSearchEngine:
             weather_res = self.weather_provider.search(q, limit=max_total)
             if weather_res:
                 return weather_res
-        return self.manager.multi_search(queries, max_total_results=max_total)
+        mgr = self.news_manager if any(is_fresh_or_news_query(q) for q in queries) else self.manager
+        return mgr.multi_search(queries, max_total_results=max_total)
