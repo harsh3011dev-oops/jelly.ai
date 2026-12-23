@@ -509,8 +509,9 @@ void calibrateMicFloor() {
     }
   }
   uint32_t ambient = count ? (uint32_t)(sum / count) : 120;
-  vadThreshold = max((uint32_t)450, min((uint32_t)3500, (uint32_t)(ambient * 3.5f + 220)));
-  Serial.printf("[VAD] Calibrated AC ambient=%u -> trigger_threshold=%u\n", (unsigned)ambient, (unsigned)vadThreshold);
+  // Strict loud-and-clear gate: ignore background chatter/fan noise
+  vadThreshold = max((uint32_t)1200, min((uint32_t)4500, (uint32_t)(ambient * 4.5f + 500)));
+  Serial.printf("[VAD] Calibrated AC ambient=%u -> strict_threshold=%u\n", (unsigned)ambient, (unsigned)vadThreshold);
 }
 
 void postVoiceBufferAndRespond(size_t recordedBytes) {
@@ -640,15 +641,17 @@ void pollHandsFreeVad() {
   } else {
     vadSpeechStreak = 0;
   }
-  if (vadSpeechStreak < 4) return; // Need ~64ms continuous voice to trigger
+  if (vadSpeechStreak < 8) return; // Need ~128ms continuous loud voice near mic
 
-  Serial.printf("[VAD] Speech detected (amp=%u >= %u) -> Listening...\n", (unsigned)amp, (unsigned)vadThreshold);
+  Serial.printf("[VAD] Loud voice detected (amp=%u >= %u) -> Listening...\n", (unsigned)amp, (unsigned)vadThreshold);
   showAvatar(AVATAR_LISTEN, "LISTENING...", ST77XX_CYAN, true);
 
   size_t recorded = copyPreRollToRecBuf();
   uint32_t lastVoiceMs = millis();
   uint32_t tStart = lastVoiceMs;
-  uint32_t silenceThresh = max((uint32_t)350, (uint32_t)(vadThreshold * 7 / 10));
+  uint32_t silenceThresh = max((uint32_t)550, (uint32_t)(vadThreshold * 7 / 10));
+  uint32_t activeFrames = 0;
+  uint32_t peakAmp = amp;
 
   while (recorded < MAX_REC_BYTES) {
     if (Serial.available()) break;
@@ -657,17 +660,30 @@ void pollHandsFreeVad() {
     if (n > 0) {
       uint32_t a = chunkAbsMean(recBuf + recorded, n);
       recorded += n;
+      if (a > peakAmp) peakAmp = a;
+      if (a >= (uint32_t)(vadThreshold * 85 / 100)) {
+        activeFrames++;
+      }
       if (a >= silenceThresh) {
         lastVoiceMs = millis();
       }
-      if ((millis() - lastVoiceMs) >= 950 && (millis() - tStart) >= 600) {
-        break; // ~0.95s silence ends utterance cleanly
+      if ((millis() - lastVoiceMs) >= 850 && (millis() - tStart) >= 650) {
+        break; // ~0.85s silence ends utterance cleanly
       }
     } else {
       delay(2);
     }
   }
-  Serial.printf("[VAD] Captured %u bytes (%u ms)\n", (unsigned)recorded, (unsigned)(millis() - tStart));
+  uint32_t durMs = millis() - tStart;
+  if (durMs < 650 || activeFrames < 6 || peakAmp < (uint32_t)(vadThreshold * 115 / 100)) {
+    Serial.printf("[VAD] Ignored background noise (dur=%ums active=%u peak=%u thresh=%u)\n",
+                  (unsigned)durMs, (unsigned)activeFrames, (unsigned)peakAmp, (unsigned)vadThreshold);
+    showAvatar(AVATAR_IDLE, alwaysListen ? "READY (SPEAK)" : "JELLY READY", ST77XX_GREEN, true);
+    drainMicBuffer(160);
+    return;
+  }
+  Serial.printf("[VAD] Clear voice captured %u bytes (%u ms, active=%u, peak=%u)\n",
+                (unsigned)recorded, (unsigned)durMs, (unsigned)activeFrames, (unsigned)peakAmp);
   postVoiceBufferAndRespond(recorded);
 }
 

@@ -123,6 +123,26 @@ def split_ready_tts_chunks(buf: str, min_sentence_chars: int = 18, clause_flush_
     return ready, rem
 
 
+_STT_NOISE_PHRASES = {
+    "you", "yeah", "yes", "no", "ok", "okay", "oh", "uh", "um", "hmm", "hm",
+    "bye", "thank you", "thanks", "thanks for watching", "thank you for watching",
+    "please subscribe", "music", "applause", "silence", "subtitles by", "amara org",
+}
+
+
+def is_clear_transcript(text: str) -> bool:
+    """Reject Whisper silence hallucinations and noisy single-word fragments."""
+    cleaned = re.sub(r"[^a-z0-9\s]", " ", (text or "").lower())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned or cleaned in _STT_NOISE_PHRASES:
+        return False
+    words = [w for w in cleaned.split() if len(w) >= 2]
+    # Require at least 2 meaningful words unless it's a clear greeting/command
+    if len(words) < 2 and cleaned not in {"hello", "hi", "hey", "jelly", "help", "stop"}:
+        return False
+    return True
+
+
 def pcm16_to_wav(pcm_bytes: bytes, sample_rate: int = 16000, channels: int = 1) -> bytes:
     """Wrap raw signed 16-bit little-endian PCM into a standard WAV container."""
     buf = io.BytesIO()
@@ -437,11 +457,38 @@ class VoiceVideoService:
             model_name = os.getenv("JELLY_STT_MODEL", "tiny.en")
             self._whisper_model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=4)
 
+        import numpy as np
+
         audio_f32 = self._wav_to_float32_16k(wav_bytes)
-        if len(audio_f32) == 0:
+        if len(audio_f32) < 6400: # < 0.4s
             return ""
-        segments, _ = self._whisper_model.transcribe(audio_f32, beam_size=1, vad_filter=True)
-        return " ".join(seg.text.strip() for seg in segments if seg.text).strip()
+        # Strict loudness gate: ignore quiet/distant background chatter
+        rms = float(np.sqrt(np.mean(audio_f32 ** 2)))
+        peak = float(np.max(np.abs(audio_f32)))
+        if rms < 0.018 or peak < 0.10:
+            return ""
+
+        segments, _ = self._whisper_model.transcribe(
+            audio_f32,
+            beam_size=1,
+            vad_filter=True,
+            vad_parameters={"min_speech_duration_ms": 250, "min_silence_duration_ms": 500, "threshold": 0.65},
+            condition_on_previous_text=False,
+        )
+        kept = []
+        for seg in segments:
+            txt = (seg.text or "").strip()
+            if not txt:
+                continue
+            if getattr(seg, "no_speech_prob", 0.0) > 0.50:
+                continue
+            if getattr(seg, "avg_logprob", 0.0) < -0.80:
+                continue
+            if getattr(seg, "compression_ratio", 1.0) > 2.2:
+                continue
+            kept.append(txt)
+        final_text = " ".join(kept).strip()
+        return final_text if is_clear_transcript(final_text) else ""
 
     # ── TTS ────────────────────────────────────────────────────────────────
     def _find_kokoro_files(self) -> Optional[Tuple[Path, Path]]:
