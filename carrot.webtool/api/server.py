@@ -164,13 +164,16 @@ def create_app(
         verified = orch.process_query(message)
         meta = getattr(orch, "last_meta", {}) or {}
         latency_ms = meta.get("latency_ms") or int((time.time() - t0) * 1000)
+        route_str = str(meta.get("route") or "UNKNOWN")
         answer = verified.final_text if verified else ""
         spoken_text = clean_text_for_tts(answer)
+        display_answer = spoken_text if route_str == "COLLEGE" else answer
+        out_sources = [] if route_str == "COLLEGE" else (meta.get("sources") or [])
         tts_id = vv.synthesize_and_cache(spoken_text) if (want_tts and spoken_text) else None
         return ChatResponse(
-            answer=answer,
-            route=str(meta.get("route") or "UNKNOWN"),
-            sources=meta.get("sources") or [],
+            answer=display_answer,
+            route=route_str,
+            sources=out_sources,
             blocked=bool(meta.get("blocked", False)),
             latency_ms=latency_ms,
             truth_state=verified.response_state.value if verified else "ABSTAIN",
@@ -334,9 +337,9 @@ def create_app(
                         meta = getattr(orch, "last_meta", {}) or {}
                         state_box["route"] = str(meta.get("route") or "UNKNOWN")
                         final_ans = verified.final_text if verified else ""
-                        state_box["answer"] = final_ans
-
                         cleaned = clean_text_for_tts(final_ans)
+                        state_box["answer"] = cleaned if state_box["route"] == "COLLEGE" else final_ans
+
                         parts, tail = split_ready_tts_chunks(cleaned, min_sentence_chars=6, clause_flush_chars=80)
                         for p in parts:
                             sentence_q.put(p)

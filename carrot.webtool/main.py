@@ -710,9 +710,8 @@ class NovaOrchestrator:
                         claim_support_rate=0.0 if is_struct_abstain else 1.0,
                     )
                     if not self._suppress_stream_print:
-                        print(f"{BOLD}\nJelly Response:{RESET}\n\n{ans_tpl}")
-                        if s_docs:
-                            self._print_sources(s_docs)
+                        clean_col_print = re.sub(r"\s*\((?:Source|Date):[^)]+\)", "", ans_tpl, flags=re.IGNORECASE).strip()
+                        print(f"{BOLD}\nJelly Response:{RESET}\n\n{clean_col_print}")
                         self._display_truth_state(verified)
                     self.context_manager.add_turn(user_query, effective_query, response_text=verified.final_text)
                     total_time = time.time() - start_total
@@ -876,9 +875,8 @@ class NovaOrchestrator:
                 )
             self.context_manager.add_turn(user_query, effective_query, response_text=verified.final_text)
             if not self._suppress_stream_print:
-                print(f"{BOLD}\nJelly Response:{RESET}\n\n{verified.final_text}")
-                if not is_abstained:
-                    self._print_sources(college_docs)
+                clean_col_print = re.sub(r"\s*\((?:Source|Date):[^)]+\)", "", verified.final_text, flags=re.IGNORECASE).strip()
+                print(f"{BOLD}\nJelly Response:{RESET}\n\n{clean_col_print}")
                 self._display_truth_state(verified)
             total_time = time.time() - start_total
             self.last_meta = {

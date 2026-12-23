@@ -74,24 +74,36 @@ def detect_video_intent(message: str) -> Tuple[bool, Optional[str], Optional[str
 
 
 _NOTICE_LINE_RE = re.compile(r"^>\s*(?:⚠️|Notice:|This answer was generated).*$", re.IGNORECASE)
-_CITATION_TAIL_RE = re.compile(r"\s*\(Source:[^)]+\)", re.IGNORECASE)
+_VERIFIED_SOURCES_BLOCK_RE = re.compile(r"\bVerified\s+Sources?:.*$", re.IGNORECASE | re.DOTALL)
+_CITATION_TAIL_RE = re.compile(r"\s*\((?:Source|Date):[^)]+\)", re.IGNORECASE)
+_PLAIN_SOURCE_TAIL_RE = re.compile(r"\s*\bSource\s*:[^\n.!?]+", re.IGNORECASE)
 _BRACKET_CITE_RE = re.compile(r"\s*\[\d+\]")
+_NOTES_LEAD_RE = re.compile(
+    r"^(?:from\s+the\s+notes(?:\s+here)?|according\s+to\s+the\s+(?:passage|context|notes)|the\s+context\s+states\s+that)\s*,?\s*",
+    re.IGNORECASE,
+)
 
 
 def clean_text_for_tts(text: str) -> str:
-    """Strip UI notice banners, markdown quotes, URLs, and citation tags before speaking."""
+    """Strip UI notice banners, source attributions, URLs, citations, and filler prefixes before speaking."""
     lines = []
     for raw_line in (text or "").splitlines():
         line = raw_line.strip()
         if not line or _NOTICE_LINE_RE.match(line):
             continue
+        if re.match(r"^verified\s+sources?:\s*$", line, re.IGNORECASE):
+            break
         lines.append(line.lstrip("> ").strip())
     joined = " ".join(lines)
+    joined = _VERIFIED_SOURCES_BLOCK_RE.sub("", joined)
     joined = _CITATION_TAIL_RE.sub("", joined)
+    joined = _PLAIN_SOURCE_TAIL_RE.sub("", joined)
     joined = _BRACKET_CITE_RE.sub("", joined)
     joined = URL_RE.sub("", joined)
+    joined = _NOTES_LEAD_RE.sub("", joined)
     joined = re.sub(r"[*_`#]+", "", joined)
     joined = re.sub(r"\s+([.,!?;:])", r"\1", joined)
+    joined = re.sub(r"([.!?])\s*\1+", r"\1", joined)
     return re.sub(r"\s+", " ", joined).strip()
 
 
