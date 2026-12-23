@@ -24,7 +24,13 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from api.voice_video import VoiceVideoService, compute_lipsync_timeline, is_safe_media_url, wav_to_pcm16
+from api.voice_video import (
+    VoiceVideoService,
+    clean_text_for_tts,
+    compute_lipsync_timeline,
+    is_safe_media_url,
+    wav_to_pcm16,
+)
 from config import settings
 from main import NovaOrchestrator
 from safety import SentenceStreamFilter
@@ -154,7 +160,8 @@ def create_app(
         meta = getattr(orch, "last_meta", {}) or {}
         latency_ms = meta.get("latency_ms") or int((time.time() - t0) * 1000)
         answer = verified.final_text if verified else ""
-        tts_id = vv.synthesize_and_cache(answer) if want_tts else None
+        spoken_text = clean_text_for_tts(answer)
+        tts_id = vv.synthesize_and_cache(spoken_text) if (want_tts and spoken_text) else None
         return ChatResponse(
             answer=answer,
             route=str(meta.get("route") or "UNKNOWN"),

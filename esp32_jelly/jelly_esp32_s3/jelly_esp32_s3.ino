@@ -58,6 +58,7 @@ static constexpr char     DEFAULT_BASE_URL[] = "https://raspberrypi-1.tailc8c1f6
 static constexpr uint32_t AUDIO_SAMPLE_RATE  = 16000;
 static constexpr size_t   MAX_REC_SECONDS    = 8;
 static constexpr size_t   MAX_REC_BYTES      = AUDIO_SAMPLE_RATE * 2 * MAX_REC_SECONDS;
+static constexpr size_t   PREROLL_BYTES      = AUDIO_SAMPLE_RATE * 2 * 2 / 5; // 0.4s pre-roll
 static constexpr size_t   MAX_JPG_FRAME_LEN  = 65536;
 
 // ── Globals ───────────────────────────────────────────────────────────────
@@ -71,12 +72,18 @@ String wifiSsid = "";
 String wifiPass = "";
 String baseUrl  = DEFAULT_BASE_URL;
 
-uint8_t *recBuf   = nullptr;
-uint8_t *jpgBuf   = nullptr;
+uint8_t *recBuf     = nullptr;
+uint8_t *preRollBuf = nullptr;
+size_t   preRollPos = 0;
+bool     preRollFull = false;
+uint8_t *jpgBuf     = nullptr;
 bool     micReady    = false;
 bool     spkReady    = false;
 bool     tftReady    = false;
 bool     piAudioMode = true; // Default: Pi Bluetooth speaker + ESP32 TFT lip-sync
+bool     alwaysListen = true; // Default: hands-free VAD without holding BOOT
+uint32_t vadThreshold = 650;
+uint8_t  vadSpeechStreak = 0;
 
 enum AvatarState {
   AVATAR_IDLE = 0,
@@ -153,10 +160,11 @@ void drawNoticeOverlay(const String &title, const String &body, uint16_t color) 
 // ── Config & Wi-Fi ────────────────────────────────────────────────────────
 void loadConfig() {
   prefs.begin("jelly", true);
-  wifiSsid    = prefs.getString("ssid", "");
-  wifiPass    = prefs.getString("pass", "");
-  baseUrl     = prefs.getString("url", DEFAULT_BASE_URL);
-  piAudioMode = prefs.getBool("pi_audio", true);
+  wifiSsid     = prefs.getString("ssid", "");
+  wifiPass     = prefs.getString("pass", "");
+  baseUrl      = prefs.getString("url", DEFAULT_BASE_URL);
+  piAudioMode  = prefs.getBool("pi_audio", true);
+  alwaysListen = prefs.getBool("vad", true);
   prefs.end();
   baseUrl.trim();
   if (baseUrl.length() == 0) baseUrl = DEFAULT_BASE_URL;
@@ -405,6 +413,11 @@ void handleJellyResponse(const String &jsonBody, bool isVoiceResponse) {
   String ttsPiPlayUrl = doc["tts_pi_play_url"] | "";
   String framesUrl    = doc["video_frames_url"] | "";
 
+  if (route == "STT_EMPTY") {
+    showAvatar(AVATAR_IDLE, "READY (SPEAK)", ST77XX_GREEN, true);
+    return;
+  }
+
   if (isVoiceResponse && transcript.length() > 0) {
     Serial.printf("[YOU]: %s\n", transcript.c_str());
   }
@@ -456,6 +469,137 @@ void sendTextQuery(const String &question, bool wantTts = true) {
   }
 }
 
+void drainMicBuffer(uint32_t ms = 260) {
+  if (!micReady) return;
+  uint8_t dump[512];
+  uint32_t t0 = millis();
+  while (millis() - t0 < ms) {
+    size_t got = i2sMic.readBytes((char *)dump, sizeof(dump));
+    if (got == 0) delay(4);
+  }
+  preRollPos = 0;
+  preRollFull = false;
+  vadSpeechStreak = 0;
+}
+
+void calibrateMicFloor() {
+  if (!micReady) return;
+  uint8_t tmp[512];
+  uint64_t sum = 0;
+  uint32_t count = 0;
+  uint32_t t0 = millis();
+  while (millis() - t0 < 450) {
+    size_t got = i2sMic.readBytes((char *)tmp, sizeof(tmp));
+    if (got > 0) {
+      sum += chunkAbsMean(tmp, got);
+      count++;
+    } else {
+      delay(4);
+    }
+  }
+  uint32_t ambient = count ? (uint32_t)(sum / count) : 200;
+  vadThreshold = max((uint32_t)550, min((uint32_t)3500, (uint32_t)(ambient * 2.5f + 180)));
+  Serial.printf("[VAD] Calibrated ambient=%u -> trigger_threshold=%u\n", (unsigned)ambient, (unsigned)vadThreshold);
+}
+
+void postVoiceBufferAndRespond(size_t recordedBytes) {
+  if (recordedBytes < (AUDIO_SAMPLE_RATE * 2 * 45 / 100)) { // < 0.45s
+    showAvatar(AVATAR_IDLE, alwaysListen ? "READY (SPEAK)" : "JELLY READY", ST77XX_GREEN, true);
+    drainMicBuffer(120);
+    return;
+  }
+
+  showAvatar(AVATAR_THINK, "THINKING...", ST77XX_YELLOW, true);
+  WiFiClient plainClient;
+  WiFiClientSecure tlsClient;
+  HTTPClient http;
+  http.setTimeout(60000);
+  String url = baseUrl + "/v1/voice?sample_rate=" + String(AUDIO_SAMPLE_RATE) + "&tts=1";
+  if (!beginHttpUrl(http, plainClient, tlsClient, url)) return;
+  http.addHeader("Content-Type", "application/octet-stream");
+
+  int code = http.POST(recBuf, recordedBytes);
+  String resp = http.getString();
+  http.end();
+
+  if (code == 200) {
+    handleJellyResponse(resp, true);
+  } else {
+    Serial.printf("[VOICE] HTTP %d: %s\n", code, resp.c_str());
+    showAvatar(AVATAR_IDLE, "VOICE ERR " + String(code), ST77XX_RED, true);
+  }
+  delay(250); // let speaker tail settle
+  drainMicBuffer(300);
+  lastBlinkCycleMs = millis();
+}
+
+void pushPreRoll(const uint8_t *data, size_t n) {
+  if (!preRollBuf || n == 0) return;
+  for (size_t i = 0; i < n; i++) {
+    preRollBuf[preRollPos++] = data[i];
+    if (preRollPos >= PREROLL_BYTES) {
+      preRollPos = 0;
+      preRollFull = true;
+    }
+  }
+}
+
+size_t copyPreRollToRecBuf() {
+  if (!preRollBuf || !recBuf) return 0;
+  if (!preRollFull) {
+    memcpy(recBuf, preRollBuf, preRollPos);
+    return preRollPos;
+  }
+  size_t tail = PREROLL_BYTES - preRollPos;
+  memcpy(recBuf, preRollBuf + preRollPos, tail);
+  memcpy(recBuf + tail, preRollBuf, preRollPos);
+  return PREROLL_BYTES;
+}
+
+void pollHandsFreeVad() {
+  if (!alwaysListen || !micReady || !recBuf || WiFi.status() != WL_CONNECTED) return;
+  uint8_t frame[512];
+  size_t got = i2sMic.readBytes((char *)frame, sizeof(frame));
+  if (got == 0) return;
+
+  pushPreRoll(frame, got);
+  uint32_t amp = chunkAbsMean(frame, got);
+  if (amp >= vadThreshold) {
+    vadSpeechStreak++;
+  } else {
+    vadSpeechStreak = 0;
+  }
+  if (vadSpeechStreak < 3) return; // Need ~48ms continuous speech to trigger
+
+  Serial.printf("[VAD] Speech detected (amp=%u >= %u) -> Listening...\n", (unsigned)amp, (unsigned)vadThreshold);
+  showAvatar(AVATAR_LISTEN, "LISTENING...", ST77XX_CYAN, true);
+
+  size_t recorded = copyPreRollToRecBuf();
+  uint32_t lastVoiceMs = millis();
+  uint32_t tStart = lastVoiceMs;
+  uint32_t silenceThresh = max((uint32_t)350, (uint32_t)(vadThreshold * 7 / 10));
+
+  while (recorded < MAX_REC_BYTES) {
+    if (Serial.available()) break;
+    size_t toRead = min((size_t)512, MAX_REC_BYTES - recorded);
+    size_t n = i2sMic.readBytes((char *)(recBuf + recorded), toRead);
+    if (n > 0) {
+      uint32_t a = chunkAbsMean(recBuf + recorded, n);
+      recorded += n;
+      if (a >= silenceThresh) {
+        lastVoiceMs = millis();
+      }
+      if ((millis() - lastVoiceMs) >= 950 && (millis() - tStart) >= 600) {
+        break; // ~0.95s silence ends utterance cleanly
+      }
+    } else {
+      delay(2);
+    }
+  }
+  Serial.printf("[VAD] Captured %u bytes (%u ms)\n", (unsigned)recorded, (unsigned)(millis() - tStart));
+  postVoiceBufferAndRespond(recorded);
+}
+
 void recordAndSendVoice() {
   if (!micReady || !recBuf) {
     Serial.println("[MIC] I2S Mic not initialized.");
@@ -474,33 +618,8 @@ void recordAndSendVoice() {
     recorded += got;
     if (got == 0) delay(2);
   }
-  uint32_t durMs = millis() - t0;
-  Serial.printf("[MIC] Captured %u bytes (%u ms)\n", (unsigned)recorded, (unsigned)durMs);
-
-  if (recorded < (AUDIO_SAMPLE_RATE * 2 / 3)) {
-    showAvatar(AVATAR_IDLE, "HOLD BOOT TO TALK", ST77XX_CYAN, true);
-    return;
-  }
-
-  showAvatar(AVATAR_THINK, "THINKING...", ST77XX_YELLOW, true);
-  WiFiClient plainClient;
-  WiFiClientSecure tlsClient;
-  HTTPClient http;
-  http.setTimeout(60000);
-  String url = baseUrl + "/v1/voice?sample_rate=" + String(AUDIO_SAMPLE_RATE) + "&tts=1";
-  if (!beginHttpUrl(http, plainClient, tlsClient, url)) return;
-  http.addHeader("Content-Type", "application/octet-stream");
-
-  int code = http.POST(recBuf, recorded);
-  String resp = http.getString();
-  http.end();
-
-  if (code == 200) {
-    handleJellyResponse(resp, true);
-  } else {
-    Serial.printf("[VOICE] HTTP %d: %s\n", code, resp.c_str());
-    showAvatar(AVATAR_IDLE, "VOICE ERR " + String(code), ST77XX_RED, true);
-  }
+  Serial.printf("[MIC] Captured %u bytes (%u ms)\n", (unsigned)recorded, (unsigned)(millis() - t0));
+  postVoiceBufferAndRespond(recorded);
 }
 
 // ── Idle Eye-Blink Scheduler ──────────────────────────────────────────────
@@ -512,7 +631,7 @@ void updateIdleBlink() {
   else if (elapsed >= 2380 && elapsed < 2440) target = AVATAR_HALF;
 
   if (target != currentDrawnFrame) {
-    String label = (WiFi.status() == WL_CONNECTED) ? "JELLY READY" : "SET_WIFI via USB";
+    String label = (WiFi.status() == WL_CONNECTED) ? (alwaysListen ? "READY (SPEAK)" : "JELLY READY") : "SET_WIFI via USB";
     uint16_t col = (WiFi.status() == WL_CONNECTED) ? ST77XX_GREEN : ST77XX_YELLOW;
     showAvatar(target, label, col);
   }
@@ -554,16 +673,29 @@ void handleSerialLine(String line) {
     prefs.begin("jelly", false); prefs.putBool("pi_audio", false); prefs.end();
     piAudioMode = false;
     Serial.println("[CFG] Audio output: ESP32 MAX98357A speaker");
+  } else if (line == "VAD_ON") {
+    prefs.begin("jelly", false); prefs.putBool("vad", true); prefs.end();
+    alwaysListen = true;
+    calibrateMicFloor();
+    Serial.println("[CFG] Hands-free voice listening ON");
+  } else if (line == "VAD_OFF") {
+    prefs.begin("jelly", false); prefs.putBool("vad", false); prefs.end();
+    alwaysListen = false;
+    Serial.println("[CFG] Hands-free voice listening OFF (use BOOT button)");
+  } else if (line == "RECAL_MIC") {
+    calibrateMicFloor();
   } else if (line == "STATUS") {
-    Serial.printf("SSID=%s | WIFI=%s | AUDIO=%s | URL=%s | PSRAM=%d | FREE_PSRAM=%u\n",
+    Serial.printf("SSID=%s | WIFI=%s | AUDIO=%s | VAD=%s(%u) | URL=%s | PSRAM=%d | FREE_PSRAM=%u\n",
                   wifiSsid.c_str(),
                   WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "DISCONNECTED",
                   piAudioMode ? "PI_BT" : "ESP32_SPK",
+                  alwaysListen ? "ON" : "OFF",
+                  (unsigned)vadThreshold,
                   baseUrl.c_str(),
                   psramFound() ? 1 : 0,
                   (unsigned)ESP.getFreePsram());
   } else if (line == "HELP") {
-    Serial.println("Commands: SET_WIFI <ssid>|<pass> | SET_URL <url> | AUDIO_PI | AUDIO_ESP | ASK <text> | VIDEO <url|topic> | STATUS");
+    Serial.println("Commands: SET_WIFI <ssid>|<pass> | SET_URL <url> | AUDIO_PI | AUDIO_ESP | VAD_ON | VAD_OFF | RECAL_MIC | ASK <text> | VIDEO <url|topic> | STATUS");
   } else {
     sendTextQuery(line, true);
   }
@@ -580,11 +712,13 @@ void setup() {
   digitalWrite(TFT_BL, HIGH);
 
   if (psramFound()) {
-    recBuf = (uint8_t *)ps_malloc(MAX_REC_BYTES);
-    jpgBuf = (uint8_t *)ps_malloc(MAX_JPG_FRAME_LEN);
+    recBuf     = (uint8_t *)ps_malloc(MAX_REC_BYTES);
+    preRollBuf = (uint8_t *)ps_malloc(PREROLL_BYTES);
+    jpgBuf     = (uint8_t *)ps_malloc(MAX_JPG_FRAME_LEN);
   } else {
-    recBuf = (uint8_t *)malloc(64000);
-    jpgBuf = (uint8_t *)malloc(32768);
+    recBuf     = (uint8_t *)malloc(64000);
+    preRollBuf = (uint8_t *)malloc(PREROLL_BYTES);
+    jpgBuf     = (uint8_t *)malloc(32768);
   }
 
   tftSPI.begin(TFT_SCK, -1, TFT_MOSI, TFT_CS);
@@ -615,8 +749,9 @@ void setup() {
 
   loadConfig();
   ensureWiFi();
+  calibrateMicFloor();
   lastBlinkCycleMs = millis();
-  Serial.println("Type HELP for Serial commands, or hold BOOT (GPIO 0) to talk.");
+  Serial.println("Jelly is hands-free ready! Just speak (or press BOOT / type HELP).");
 }
 
 void loop() {
@@ -633,6 +768,7 @@ void loop() {
     }
   } else {
     updateIdleBlink();
+    pollHandsFreeVad();
   }
-  delay(20);
+  delay(8);
 }

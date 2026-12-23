@@ -73,6 +73,28 @@ def detect_video_intent(message: str) -> Tuple[bool, Optional[str], Optional[str
     return True, None, (topic or None)
 
 
+_NOTICE_LINE_RE = re.compile(r"^>\s*(?:⚠️|Notice:|This answer was generated).*$", re.IGNORECASE)
+_CITATION_TAIL_RE = re.compile(r"\s*\(Source:[^)]+\)", re.IGNORECASE)
+_BRACKET_CITE_RE = re.compile(r"\s*\[\d+\]")
+
+
+def clean_text_for_tts(text: str) -> str:
+    """Strip UI notice banners, markdown quotes, URLs, and citation tags before speaking."""
+    lines = []
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        if not line or _NOTICE_LINE_RE.match(line):
+            continue
+        lines.append(line.lstrip("> ").strip())
+    joined = " ".join(lines)
+    joined = _CITATION_TAIL_RE.sub("", joined)
+    joined = _BRACKET_CITE_RE.sub("", joined)
+    joined = URL_RE.sub("", joined)
+    joined = re.sub(r"[*_`#]+", "", joined)
+    joined = re.sub(r"\s+([.,!?;:])", r"\1", joined)
+    return re.sub(r"\s+", " ", joined).strip()
+
+
 def pcm16_to_wav(pcm_bytes: bytes, sample_rate: int = 16000, channels: int = 1) -> bytes:
     """Wrap raw signed 16-bit little-endian PCM into a standard WAV container."""
     buf = io.BytesIO()
