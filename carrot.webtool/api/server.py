@@ -324,7 +324,9 @@ def create_app(
                 with app.state.orch_lock:
                     prev_cb = getattr(orch, "_stream_token_cb", None)
                     prev_status_cb = getattr(orch, "_status_cb", None)
-                    orch._stream_token_cb = _on_token
+                    # Keep live token callback disabled until the single final answer is verified
+                    # (prevents double speaking: refusal/draft + NOVA corrected answer).
+                    orch._stream_token_cb = None
                     orch._status_cb = _on_status
                     try:
                         _on_status("THINKING...")
@@ -334,17 +336,12 @@ def create_app(
                         final_ans = verified.final_text if verified else ""
                         state_box["answer"] = final_ans
 
-                        if not state_box["emitted_any"]:
-                            cleaned = clean_text_for_tts(final_ans)
-                            parts, tail = split_ready_tts_chunks(cleaned, min_sentence_chars=6, clause_flush_chars=80)
-                            for p in parts:
-                                sentence_q.put(p)
-                            if tail.strip():
-                                sentence_q.put(tail.strip())
-                        else:
-                            rem_clean = clean_text_for_tts(state_box["buf"])
-                            if rem_clean:
-                                sentence_q.put(rem_clean)
+                        cleaned = clean_text_for_tts(final_ans)
+                        parts, tail = split_ready_tts_chunks(cleaned, min_sentence_chars=6, clause_flush_chars=80)
+                        for p in parts:
+                            sentence_q.put(p)
+                        if tail.strip():
+                            sentence_q.put(tail.strip())
                     except Exception as exc:
                         err_msg = "Sorry, I had trouble answering that. Please try again."
                         state_box["route"] = "ERROR"

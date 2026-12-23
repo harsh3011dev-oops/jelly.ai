@@ -42,7 +42,7 @@ from retriever.india_kb_retriever import IndiaKBRetriever
 from retriever.entity_matcher import extract_entity_profile
 from retriever.extractor import WebContentExtractor
 from retriever.models import ExtractedDocument
-from retriever.news_db_retriever import LocalNewsRetriever
+from retriever.news_db_retriever import LocalNewsRetriever, clean_mojibake
 from retriever.relevance import filter_and_rank_documents, is_evidence_relevant, is_evidence_sufficient
 from retriever.web_search import WebSearchEngine
 from retriever.search_providers import fetch_wikipedia_summary
@@ -936,8 +936,9 @@ class NovaOrchestrator:
         start_total: float,
         persist: bool = True,
     ) -> VerifiedResponse:
+        verified.final_text = clean_mojibake(verified.final_text)
         out_chk = self.output_filter.check(verified.final_text)
-        verified.final_text = out_chk.text
+        verified.final_text = clean_mojibake(out_chk.text)
         if not out_chk.safe:
             verified = VerifiedResponse(
                 final_text=out_chk.text,
@@ -947,16 +948,24 @@ class NovaOrchestrator:
             )
             persist = False
             docs = []
-        # Zero-hallucination guard on web/news answers: if every claim was uncorroborated by sources,
-        # extract a real non-title sentence from retrieved sources or abstain cleanly.
+        # Strict anti-hallucination guard on web/news answers:
+        # If ANY factual claim is uncorroborated by retrieved sources (e.g., stale/invented coach name or year),
+        # replace with a single clean verified sentence straight from the retrieved sources (or abstain cleanly).
         elif (
             docs
             and verified.claims
-            and verified.unsupported_claims_count >= len(verified.claims)
+            and (
+                verified.unsupported_claims_count >= len(verified.claims)
+                or (
+                    verified.response_state != ResponseState.VERIFIED
+                    and verified.unsupported_claims_count > 0
+                )
+            )
         ):
             ext = self.output_filter.best_extractive_sentence(effective_query, docs)
             if ext:
-                ext_chk = self.output_filter.check(ext)
+                ext_clean = clean_mojibake(ext)
+                ext_chk = self.output_filter.check(ext_clean)
                 if not ext_chk.safe:
                     verified = VerifiedResponse(
                         final_text=ext_chk.text,
@@ -968,12 +977,10 @@ class NovaOrchestrator:
                     docs = []
                 else:
                     re_ver = self.verifier.audit_and_verify_response(effective_query, ext_chk.text, docs)
-                    verified.final_text = ext_chk.text
+                    verified.final_text = clean_mojibake(ext_chk.text)
                     verified.response_state = re_ver.response_state
                     verified.unsupported_claims_count = re_ver.unsupported_claims_count
                     verified.citation_support_rate = re_ver.citation_support_rate
-                    if not self._suppress_stream_print:
-                        print(f"\n{GREEN}[GROUNDED CORRECTION]:{RESET} {verified.final_text}")
             else:
                 verified = VerifiedResponse(
                     final_text=FIXED_REPLIES["not_in_context_general"],
@@ -989,9 +996,11 @@ class NovaOrchestrator:
                 verified_answer=verified.final_text,
                 truth_state=verified.response_state.value,
             )
-        if docs:
-            self._print_sources(docs)
-        self._display_truth_state(verified)
+        if not self._suppress_stream_print:
+            print(f"{BOLD}\nJelly Response:{RESET}\n\n{verified.final_text}")
+            if docs:
+                self._print_sources(docs)
+            self._display_truth_state(verified)
         self.context_manager.add_turn(user_query, effective_query, response_text=verified.final_text)
         total_time = time.time() - start_total
         self.last_meta = {
@@ -1000,8 +1009,9 @@ class NovaOrchestrator:
             "sources": [{"title": d.title, "date": d.published_date, "url": d.url} for d in docs],
             "latency_ms": int(total_time * 1000),
         }
-        print(f"\n{YELLOW}------------------------------------------------------------{RESET}")
-        print(f"{CYAN}✓ Total Execution Latency: {total_time:.2f}s{RESET}\n")
+        if not self._suppress_stream_print:
+            print(f"\n{YELLOW}------------------------------------------------------------{RESET}")
+            print(f"{CYAN}✓ Total Execution Latency: {total_time:.2f}s{RESET}\n")
         return verified
 
     def _persist_crawled_evidence(
@@ -1044,6 +1054,18 @@ class NovaOrchestrator:
             if saved_n > 0:
                 print(f"{GREEN}[LOCAL DB SYNC]{RESET} Cached {saved_n} crawled source(s) to {self.news_db.db_path.name} for fast local repeat lookup.")
 
+        if verified_answer and truth_state == ResponseState.VERIFIED.value:
+            is_volatile_market = bool(re.search(r"\b(price|rate|gold|silver|nifty|sensex|stock|share|bitcoin|crypto|score)\b", query, re.I))
+            qa_ttl = 900 if is_volatile_market else (1800 if has_weather else (24 * 3600 if is_time_sensitive else 30 * 86400))
+            self.news_db.save_qa_memory(
+                query=query,
+                answer=verified_answer,
+                docs=docs,
+                route="WEB_SEARCH",
+                is_time_sensitive=is_time_sensitive or has_weather,
+                ttl_seconds=qa_ttl,
+            )
+
         if verified_answer and truth_state == ResponseState.VERIFIED.value and not is_time_sensitive and not has_weather:
             try:
                 from datetime import datetime as _dt
@@ -1078,7 +1100,7 @@ class NovaOrchestrator:
 
         max_ev_chars = int(getattr(settings, "MAX_EVIDENCE_TOKENS", 1000) * 3.8)
         if getattr(settings, "LLM_BACKEND", "") == "llama_cpp":
-            max_ev_chars = min(max_ev_chars, 2400)
+            max_ev_chars = min(max_ev_chars, 1200)
         if not all_chunks:
             blocks = []
             used = 0
@@ -1266,12 +1288,17 @@ class NovaOrchestrator:
         ]
 
     def _perform_live_web_search(self, user_query: str, search_queries: List[str]) -> List[ExtractedDocument]:
-        # Try Wikipedia REST/Action API summary first for non-temporal factual/biographical queries (~0.4s)
+        # Try Wikipedia REST/Action API summary first ONLY for evergreen encyclopedic queries (~0.4s)
+        # Never use Wikipedia fast-path for "new/latest/current/coach/captain/appointment/news" queries!
         if re.match(
             r"^(?:can\s+you\s+tell\s+me\s+|please\s+)?(?:who\s+(?:is|was|are)|what\s+(?:is|was|are)|tell\s+me\s+about|biography\s+of|explain|define|history\s+of)\s+",
             user_query.strip(),
             re.IGNORECASE,
-        ) and not re.search(r"\b(latest|news|today|yesterday|score|price|rate|weather|forecast|2025|2026|current|now|recent)\b", user_query, re.IGNORECASE):
+        ) and not re.search(
+            r"\b(new|latest|news|today|yesterday|score|price|rate|weather|forecast|2024|2025|2026|current|now|recent|appointed|upcoming|coach|captain|winner|champion|head\s+coach|ceo|minister|president)\b",
+            user_query,
+            re.IGNORECASE,
+        ):
             self._emit_status("SEARCHING WIKI...")
             wiki_doc = fetch_wikipedia_summary(user_query, timeout=3.0)
             if wiki_doc is not None and is_evidence_relevant(user_query, [wiki_doc]):
@@ -1320,19 +1347,28 @@ class NovaOrchestrator:
             )
         max_toks = settings.MAX_TOKENS_DETAIL if variant == "GENERAL_DETAIL" else settings.MAX_TOKENS_DEFAULT
         if getattr(settings, "LLM_BACKEND", "") == "llama_cpp" and variant != "GENERAL_DETAIL":
-            max_toks = min(max_toks, 110)
+            max_toks = min(max_toks, 80)
 
         self._emit_status("WRITING ANSWER...")
         synthesis_prompt = f"Context:\n{evidence_context}\n\nQuestion: {user_query}"
-        raw_gen = self._generate_with_output_guard(
-            synthesis_prompt,
-            system_prompt=active_system_prompt,
-            temperature=settings.GROUNDED_TEMPERATURE,
-            max_tokens=max_toks,
-            repetition_penalty=settings.GROUNDED_REPETITION_PENALTY,
-            user_query=user_query,
-        )
-        return self.output_filter.check(raw_gen).text
+        # Always suppress raw draft streaming for RAG/web answers so only ONE verified final answer is printed/spoken
+        prev_sup = self._suppress_stream_print
+        prev_live = self._allow_live_token_cb
+        self._suppress_stream_print = True
+        self._allow_live_token_cb = False
+        try:
+            raw_gen = self._generate_with_output_guard(
+                synthesis_prompt,
+                system_prompt=active_system_prompt,
+                temperature=settings.GROUNDED_TEMPERATURE,
+                max_tokens=max_toks,
+                repetition_penalty=settings.GROUNDED_REPETITION_PENALTY,
+                user_query=user_query,
+            )
+        finally:
+            self._suppress_stream_print = prev_sup
+            self._allow_live_token_cb = prev_live
+        return clean_mojibake(self.output_filter.check(raw_gen).text)
 
     def _try_india_kb(
         self, user_query: str, effective_query: str, start_total: float
@@ -1417,6 +1453,21 @@ class NovaOrchestrator:
             decision.is_time_sensitive
             and re.search(r"\b(price|rate|gold|silver|nifty|sensex|stock|share|bitcoin|score|standings?|table|position|rank|weather|today|current|latest)\b", effective_query, re.I)
         )
+        # Fast exact Q&A memory recall (instant ~0.01s, zero hallucination, always matches prior VERIFIED answer)
+        if not skip_stale_cache:
+            qa_hit = self.news_db.lookup_qa_memory(effective_query)
+            if qa_hit is not None:
+                qa_ans, qa_docs, qa_route = qa_hit
+                qa_verified = VerifiedResponse(
+                    final_text=clean_mojibake(qa_ans),
+                    response_state=ResponseState.VERIFIED,
+                    verified_sources=qa_docs,
+                    citation_support_rate=1.0,
+                )
+                return self._finalize_web_response(
+                    user_query, effective_query, decision, qa_docs, qa_verified, start_total, persist=False
+                )
+
         start_db = time.time()
         local_docs: List[ExtractedDocument] = [] if skip_stale_cache else self.news_db.search(effective_query, limit=4)
         db_time = time.time() - start_db
@@ -1480,7 +1531,6 @@ class NovaOrchestrator:
             print(f"\n{YELLOW}⚡ [CORRECTIVE RAG - RETRY] Initial evidence was off-target or incomplete. Reformulating canonical queries...{RESET}")
             retry_docs = self._perform_live_web_search(effective_query, retry_queries)
             if retry_docs:
-                print(f"{BOLD}\nNOVA Corrected Grounded Response:{RESET}\n")
                 response_text = self._synthesize_grounded_answer(effective_query, retry_docs)
                 verified = (
                     self.verifier.audit_and_verify_response(effective_query, response_text, retry_docs)

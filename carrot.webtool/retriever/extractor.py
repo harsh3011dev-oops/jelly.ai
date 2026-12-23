@@ -90,8 +90,12 @@ class WebContentExtractor:
                     timeout=(2.0, float(PER_URL_TIMEOUT)),
                     headers={"User-Agent": settings.USER_AGENT},
                 )
-                if resp.status_code == 200 and resp.text:
-                    downloaded = resp.text
+                if resp.status_code == 200 and resp.content:
+                    try:
+                        downloaded = resp.content.decode("utf-8")
+                    except UnicodeDecodeError:
+                        resp.encoding = resp.apparent_encoding or "utf-8"
+                        downloaded = resp.text
             except requests.exceptions.RequestException:
                 # Immediately skip Jina fallback if host is unreachable/refused; retain snippet fast
                 return ExtractedDocument(

@@ -7,6 +7,7 @@ Converts stored records into ExtractedDocument evidence blocks for grounded LLM 
 """
 
 import hashlib
+import json
 import logging
 import re
 import sqlite3
@@ -27,6 +28,36 @@ STOPWORDS = {
     "today", "yesterday", "current", "reports", "indicate", "that", "this", "some", "with",
     "from", "give", "show", "can", "you", "does", "did", "their", "there"
 }
+
+
+def clean_mojibake(text: str) -> str:
+    """Fix common UTF-8 bytes mis-decoded as Latin-1 (e.g. 'massâ€“energy' -> 'mass–energy')."""
+    if not text:
+        return ""
+    out = text
+    for bad, good in (
+        ("â€“", "–"), ("â€”", "—"), ("â€˜", "'"), ("â€™", "'"),
+        ("â€œ", '"'), ("â€\x9d", '"'), ("â€\xa0", " "), ("Â ", " "),
+        ("â€¢", "•"), ("â€¦", "..."), ("Â°", "°"), ("â‚¹", "₹"),
+    ):
+        if bad in out:
+            out = out.replace(bad, good)
+    return out
+
+
+def normalize_qa_key(query: str) -> str:
+    """Canonical lowercase key for exact/near-exact repeat Q&A memory lookup."""
+    q = (query or "").strip().lower()
+    q = re.sub(r"\bwheather\b", "weather", q)
+    q = re.sub(r"\btoday'?s\b", "today", q)
+    q = re.sub(r"[^a-z0-9\s]", " ", q)
+    q = re.sub(r"\s+", " ", q).strip()
+    while True:
+        new_q = re.sub(r"^(?:hey\s+jelly|jelly|please|can\s+you|could\s+you|tell\s+me)\s+", "", q)
+        if new_q == q:
+            break
+        q = new_q.strip()
+    return q
 
 
 class LocalNewsRetriever:
@@ -67,7 +98,112 @@ class LocalNewsRetriever:
                 cached_at REAL NOT NULL,
                 expires_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS qa_memory (
+                query_norm TEXT PRIMARY KEY,
+                question TEXT NOT NULL,
+                answer TEXT NOT NULL,
+                sources_json TEXT DEFAULT '[]',
+                route TEXT DEFAULT 'WEB_SEARCH',
+                is_time_sensitive INTEGER DEFAULT 0,
+                saved_at REAL NOT NULL,
+                expires_at REAL NOT NULL
+            );
         """)
+
+    def save_qa_memory(
+        self,
+        query: str,
+        answer: str,
+        docs: List[ExtractedDocument],
+        route: str = "WEB_SEARCH",
+        is_time_sensitive: bool = False,
+        ttl_seconds: int = 86400,
+    ) -> bool:
+        """Persist a single VERIFIED Q&A answer cleanly for instant, hallucination-free repeat recall."""
+        qkey = normalize_qa_key(query)
+        clean_ans = clean_mojibake((answer or "").strip())
+        if not qkey or len(clean_ans) < 12:
+            return False
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        sources = [
+            {
+                "source_index": i + 1,
+                "title": clean_mojibake(d.title or "Source"),
+                "url": d.url or "",
+                "published_date": d.published_date,
+            }
+            for i, d in enumerate((docs or [])[:3])
+        ]
+        try:
+            conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+            self._ensure_schema(conn)
+            conn.execute(
+                """
+                INSERT INTO qa_memory (query_norm, question, answer, sources_json, route, is_time_sensitive, saved_at, expires_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(query_norm) DO UPDATE SET
+                    question=excluded.question,
+                    answer=excluded.answer,
+                    sources_json=excluded.sources_json,
+                    route=excluded.route,
+                    is_time_sensitive=excluded.is_time_sensitive,
+                    saved_at=excluded.saved_at,
+                    expires_at=excluded.expires_at
+                """,
+                (qkey, query.strip(), clean_ans, json.dumps(sources, ensure_ascii=False), route, int(bool(is_time_sensitive)), now, now + ttl_seconds),
+            )
+            conn.commit()
+            conn.close()
+            return True
+        except Exception as e:
+            logger.error(f"Failed saving qa_memory: {e}")
+            return False
+
+    def lookup_qa_memory(self, query: str) -> Optional[Tuple[str, List[ExtractedDocument], str]]:
+        """Look up a previously VERIFIED answer from qa_memory (respecting TTL)."""
+        if not self.is_available():
+            return None
+        qkey = normalize_qa_key(query)
+        if not qkey:
+            return None
+        try:
+            conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+            has_tbl = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='qa_memory'").fetchone())
+            if not has_tbl:
+                conn.close()
+                return None
+            now = time.time()
+            row = conn.execute(
+                "SELECT answer, sources_json, route, expires_at FROM qa_memory WHERE query_norm = ?",
+                (qkey,),
+            ).fetchone()
+            conn.close()
+            if not row:
+                return None
+            answer, sources_json, route, expires_at = row
+            if float(expires_at) < now:
+                return None
+            docs: List[ExtractedDocument] = []
+            try:
+                for src in json.loads(sources_json or "[]"):
+                    docs.append(
+                        ExtractedDocument(
+                            source_index=int(src.get("source_index", len(docs) + 1)),
+                            title=src.get("title") or "Saved Source",
+                            url=src.get("url") or "",
+                            clean_text=answer,
+                            published_date=src.get("published_date"),
+                            word_count=len(answer.split()),
+                            is_success=True,
+                        )
+                    )
+            except Exception:
+                pass
+            return clean_mojibake(answer), docs, (route or "WEB_SEARCH")
+        except Exception as e:
+            logger.debug(f"qa_memory lookup skipped: {e}")
+            return None
 
     def save_articles(
         self,
@@ -110,13 +246,15 @@ class LocalNewsRetriever:
                 cur.execute("DELETE FROM web_cache_meta WHERE article_id = ?", (aid,))
 
             for doc in docs:
-                text = (doc.clean_text or "").strip()
+                text = clean_mojibake((doc.clean_text or "").strip())
                 url = (doc.url or "").strip()
-                if not doc.is_success or not url or len(text.split()) < 20:
+                word_cnt = len(text.split())
+                # Keep full extracted pages AND substantial search snippets (e.g. blocked news sites with useful summaries)
+                if not url or (not doc.is_success and word_cnt < 15) or word_cnt < 12:
                     continue
 
                 # Prepend query anchor lightly if query mentions weather typo etc. so repeat searches match cleanly
-                stored_title = doc.title or "Cached Web Source"
+                stored_title = clean_mojibake(doc.title or "Cached Web Source")
                 source_id = urlparse(url).netloc or "web"
                 chash = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
                 existing = cur.execute(
