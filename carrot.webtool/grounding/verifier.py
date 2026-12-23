@@ -372,6 +372,7 @@ class ClaimVerifier:
         # Remove markdown headers and URLs for processing, but track spans accurately
         cleaned = re.sub(r"#{1,6}\s+.*", "", text)
         cleaned = re.sub(r"https?://\S+", "", cleaned)
+        cleaned = re.sub(r"\s*\((?:Source|Date):[^)]+\)", "", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"\bSources?:.*", "", cleaned, flags=re.IGNORECASE | re.DOTALL)
 
         # Split into sentences or numbered bullet lines
@@ -580,7 +581,7 @@ class ClaimVerifier:
                 if title_tokens and len(body_tokens_set - title_tokens) == 0:
                     continue
                 # Context/entity checks may inspect title/heading, while lexical support checks body text only
-                combined_w = f"{doc.title or ''} {heading or ''} {w_text}".lower()
+                combined_w = re.sub(r"\s+", " ", f"{doc.title or ''} {heading or ''} {w_text}".lower())
 
                 # A. Event Qualifier Check:
                 # If claim is specific to an event (e.g. "final"), window must also mention it
@@ -768,7 +769,7 @@ class ClaimVerifier:
                     continue
 
                 # F. Substantive Lexical Overlap within proposition body ONLY (never corroborated by title/heading alone)
-                body_w = (w_text or "").lower()
+                body_w = re.sub(r"\s+", " ", (w_text or "").lower())
                 matched_words = sum(1 for w in word_tokens if w in body_w)
                 overlap_ratio = matched_words / max(len(word_tokens), 1)
 

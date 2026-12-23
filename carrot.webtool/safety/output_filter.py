@@ -187,7 +187,7 @@ class OutputSafetyFilter:
             title_words = {w for w in re.findall(r"[a-z0-9]+", title_low) if len(w) > 2}
             title_bonus = sum(2 for t in q_toks if re.search(rf"\b{re.escape(t)}\b", title_low))
             for sent in re.split(r"(?<=[.!?])\s+|\n+", d.clean_text or ""):
-                st = sent.strip()
+                st = re.sub(r"\s+", " ", sent).strip()
                 st_words = st.split()
                 if len(st) < 30 or len(st_words) < 6 or TITLE_NAV_BOILERPLATE_RE.match(st):
                     continue

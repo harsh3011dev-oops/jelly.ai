@@ -101,7 +101,7 @@ class WebContentExtractor:
                         wdata = _json.loads(wresp.read().decode("utf-8", errors="ignore"))
                     pages = (wdata.get("query") or {}).get("pages") or {}
                     page = next(iter(pages.values()), {}) if isinstance(pages, dict) else {}
-                    extract = (page.get("extract") or "").strip()
+                    extract = re.sub(r"[ \t]{2,}", " ", (page.get("extract") or "").strip())
                     if len(extract) >= 60:
                         if len(extract) > self.max_chars_per_page:
                             extract = extract[: self.max_chars_per_page].rsplit(" ", 1)[0]
