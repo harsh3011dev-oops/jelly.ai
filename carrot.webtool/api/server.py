@@ -282,7 +282,7 @@ def create_app(
                 for ev in vv.stream_sentences_pi_audio(sq_vid, fps=fps):
                     yield json.dumps(ev) + "\n"
                 if vid and target_url:
-                    yield json.dumps({"event": "video", "frames_url": f"/v1/video/frames?id={vid}"}) + "\n"
+                    yield json.dumps({"event": "video", "frames_url": f"/v1/video/frames?id={vid}&audio=pi"}) + "\n"
                 yield json.dumps({"event": "done", "route": "VIDEO_LINK", "answer": ans_vid}) + "\n"
                 return
 
@@ -436,8 +436,15 @@ def create_app(
         h: int = Query(default=128, ge=64, le=240),
         fps: int = Query(default=10, ge=2, le=20),
         max_seconds: int = Query(default=45, ge=3, le=120),
+        audio: str = Query(default="none"),
+        demo: bool = Query(default=False),
     ):
         vv = get_voice()
+        if demo:
+            return StreamingResponse(
+                vv.stream_esp32_frames("", width=w, height=h, fps=fps, max_seconds=max_seconds, demo=True),
+                media_type="application/octet-stream",
+            )
         target_url = None
         if id:
             entry = vv.get_video(id)
@@ -448,7 +455,14 @@ def create_app(
         if not target_url:
             raise HTTPException(status_code=404, detail="Video URL or id not found")
         return StreamingResponse(
-            vv.stream_esp32_frames(target_url, width=w, height=h, fps=fps, max_seconds=max_seconds),
+            vv.stream_esp32_frames(
+                target_url,
+                width=w,
+                height=h,
+                fps=fps,
+                max_seconds=max_seconds,
+                play_pi_audio=(audio.lower() == "pi"),
+            ),
             media_type="application/octet-stream",
         )
 

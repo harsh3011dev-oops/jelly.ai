@@ -317,20 +317,28 @@ bool readExactBytes(WiFiClient *stream, uint8_t *dst, size_t targetLen, uint32_t
 void playVideoFromUrl(const String &framesPath) {
   if (!tftReady || !jpgBuf || framesPath.length() == 0 || baseUrl.length() == 0) return;
   String fullUrl = makeFullUrl(framesPath);
+  if (piAudioMode && fullUrl.indexOf("audio=") < 0 && fullUrl.indexOf("demo=") < 0) {
+    fullUrl += (fullUrl.indexOf('?') >= 0 ? "&audio=pi" : "?audio=pi");
+  }
   Serial.printf("[VIDEO] Streaming frames: %s\n", fullUrl.c_str());
   showAvatar(AVATAR_THINK, "LOADING VIDEO...", ST77XX_MAGENTA, true);
 
   WiFiClient plainClient;
   WiFiClientSecure tlsClient;
   HTTPClient http;
+  http.useHTTP10(true); // Critical: avoid chunked HTTP/1.1 headers corrupting binary frame lengths
   http.setTimeout(30000);
+  http.setReuse(false);
   if (!beginHttpUrl(http, plainClient, tlsClient, fullUrl)) return;
+  http.addHeader("Connection", "close");
 
   int code = http.GET();
   if (code != 200) {
     Serial.printf("[VIDEO] HTTP %d\n", code);
     showAvatar(AVATAR_IDLE, "VIDEO ERR " + String(code), ST77XX_RED, true);
     http.end();
+    tlsClient.stop();
+    plainClient.stop();
     return;
   }
 
@@ -339,7 +347,8 @@ void playVideoFromUrl(const String &framesPath) {
   WiFiClient *stream = http.getStreamPtr();
   uint32_t framesRendered = 0;
 
-  while (http.connected()) {
+  while (http.connected() || stream->available()) {
+    if (digitalRead(BTN_PTT) == LOW) break;
     uint8_t hdr[4];
     if (!readExactBytes(stream, hdr, 4, 12000)) break;
     uint32_t frameLen = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) | ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
@@ -350,8 +359,10 @@ void playVideoFromUrl(const String &framesPath) {
   }
 
   http.end();
+  tlsClient.stop();
+  plainClient.stop();
   Serial.printf("[VIDEO] Rendered %u frames.\n", framesRendered);
-  showAvatar(AVATAR_IDLE, "JELLY READY", ST77XX_GREEN, true);
+  showAvatar(AVATAR_IDLE, alwaysListen ? "ASK NEXT QUESTION" : "JELLY READY", ST77XX_GREEN, true);
 }
 
 // ── Pi Bluetooth Playback + Synchronized ESP32 TFT Lip-Sync ───────────────
@@ -804,6 +815,9 @@ void handleSerialLine(String line) {
     showAvatar(AVATAR_IDLE, "URL SAVED", ST77XX_GREEN, true);
   } else if (line.startsWith("ASK ")) {
     sendTextQuery(line.substring(4), true);
+  } else if (line == "VIDEO_DEMO") {
+    playVideoFromUrl("/v1/video/frames?demo=1&fps=10");
+    resetMicAndReady("ASK NEXT QUESTION");
   } else if (line.startsWith("VIDEO ")) {
     sendTextQuery("play video " + line.substring(6), true);
   } else if (line == "AUDIO_PI") {

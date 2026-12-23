@@ -27,7 +27,7 @@ from urllib.parse import urlparse
 
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 VIDEO_PLAY_RE = re.compile(
-    r"\b(?:play|watch|stream|open|show|run|chala(?:o|na| do)?)\b.*\b(?:video|youtube|clip|movie|reel)\b"
+    r"\b(?:play|watch|stream|open|show|run|chala(?:o|na| do)?)\b.*\b(?:video|youtube|clip|movie|reel|on\s+(?:screen|display))\b"
     r"|\b(?:video|youtube)\b.*\b(?:play|watch|stream|open|show|run|chala(?:o|na| do)?)\b"
     r"|\bopen\s+(?:this\s+|the\s+)?(?:link|url)\b",
     re.IGNORECASE,
@@ -375,13 +375,13 @@ class VoiceVideoService:
                     ytdlp,
                     "--no-playlist",
                     "-f",
-                    "best[height<=360][ext=mp4]/best[height<=360]/best",
+                    "best[height<=360][ext=mp4][acodec!=none]/best[height<=360][acodec!=none]/18/best",
                     "-g",
                     webpage_or_media_url,
                 ],
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=18,
                 check=False,
             )
             for line in (proc.stdout or "").splitlines():
@@ -399,10 +399,11 @@ class VoiceVideoService:
         height: int = 128,
         fps: int = 10,
         max_seconds: int = 45,
+        play_pi_audio: bool = False,
+        demo: bool = False,
     ) -> Iterator[bytes]:
-        media_url = self.resolve_direct_media_url(source_url) or source_url
         ffmpeg = shutil.which("ffmpeg")
-        if not ffmpeg or not is_safe_media_url(media_url):
+        if not ffmpeg:
             yield struct.pack("<I", 0)
             return
 
@@ -411,7 +412,32 @@ class VoiceVideoService:
         r = max(2, min(20, int(fps)))
         dur = max(3, min(120, int(max_seconds)))
 
-        cmd = [ffmpeg, "-loglevel", "error"]
+        if demo:
+            cmd = [
+                ffmpeg, "-loglevel", "error", "-re",
+                "-f", "lavfi", "-i", f"testsrc2=size={w}x{h}:rate={r}",
+                "-t", str(min(dur, 12)),
+                "-pix_fmt", "yuvj420p",
+                "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "7", "pipe:1",
+            ]
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            try:
+                assert proc.stdout is not None
+                yield from iter_mjpeg_to_esp32_frames(proc.stdout)
+            finally:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+            return
+
+        media_url = self.resolve_direct_media_url(source_url) or source_url
+        if not is_safe_media_url(media_url):
+            yield struct.pack("<I", 0)
+            return
+
+        cmd = [ffmpeg, "-loglevel", "error", "-re"]
         if media_url.startswith(("http://", "https://")):
             cmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2"]
         cmd += [
@@ -423,6 +449,8 @@ class VoiceVideoService:
             f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2",
             "-r",
             str(r),
+            "-pix_fmt",
+            "yuvj420p",
             "-f",
             "image2pipe",
             "-vcodec",
@@ -431,16 +459,31 @@ class VoiceVideoService:
             "8",
             "pipe:1",
         ]
+        audio_ff = None
+        audio_play = None
+        if play_pi_audio:
+            player = shutil.which("pw-play") or shutil.which("paplay") or shutil.which("aplay")
+            if player:
+                acmd = [ffmpeg, "-loglevel", "error", "-re"]
+                if media_url.startswith(("http://", "https://")):
+                    acmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2"]
+                acmd += ["-i", media_url, "-t", str(dur), "-vn", "-f", "wav", "-ac", "1", "-ar", "22050", "pipe:1"]
+                audio_ff = subprocess.Popen(acmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                play_args = [player, "-"] if os.path.basename(player) != "aplay" else [player, "-q", "-"]
+                audio_play = subprocess.Popen(play_args, stdin=audio_ff.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         try:
             assert proc.stdout is not None
             yield from iter_mjpeg_to_esp32_frames(proc.stdout)
         finally:
-            try:
-                proc.kill()
-                proc.wait(timeout=2)
-            except Exception:
-                pass
+            for p in (proc, audio_play, audio_ff):
+                if p is not None:
+                    try:
+                        p.kill()
+                        p.wait(timeout=2)
+                    except Exception:
+                        pass
 
     def stream_esp32_video_audio(
         self,
