@@ -99,6 +99,36 @@ def wav_to_pcm16(wav_bytes: bytes) -> bytes:
     return wav_bytes
 
 
+def compute_lipsync_timeline(wav_bytes: bytes, fps: int = 12) -> str:
+    """Encode 16-bit WAV amplitude at `fps` into compact '0'/'1'/'2' mouth frames."""
+    import array
+
+    sr = 16000
+    pcm_raw = wav_bytes
+    if len(wav_bytes) >= 12 and wav_bytes[:4] == b"RIFF":
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            sr = wf.getframerate() or 16000
+            pcm_raw = wf.readframes(wf.getnframes())
+    samples = array.array("h")
+    usable = len(pcm_raw) - (len(pcm_raw) % 2)
+    samples.frombytes(pcm_raw[:usable])
+    if not samples:
+        return "0"
+
+    step = max(1, sr // max(1, int(fps)))
+    out = []
+    for i in range(0, len(samples), step):
+        win = samples[i : i + step]
+        avg_amp = sum(abs(x) for x in win) / max(1, len(win))
+        if avg_amp > 2100:
+            out.append("2")
+        elif avg_amp > 650:
+            out.append("1")
+        else:
+            out.append("0")
+    return "".join(out) or "0"
+
+
 def iter_mjpeg_to_esp32_frames(stdout_stream: Any) -> Iterator[bytes]:
     """
     Parse raw MJPEG byte stream (SOI 0xFFD8 .. EOI 0xFFD9) and yield
@@ -380,6 +410,31 @@ class VoiceVideoService:
 
     def get_cached_tts_wav(self, tts_id: str) -> Optional[bytes]:
         return self._tts_cache.get(tts_id)
+
+    def play_wav_on_pi_speaker(self, wav_bytes: bytes) -> bool:
+        """Play WAV asynchronously on Pi default output (Bluetooth / PipeWire / ALSA)."""
+        import tempfile
+        import threading
+
+        player = shutil.which("pw-play") or shutil.which("paplay") or shutil.which("aplay")
+        if not player or not wav_bytes:
+            return False
+
+        fd, tmp_path = tempfile.mkstemp(prefix="jelly_tts_", suffix=".wav")
+        os.close(fd)
+        Path(tmp_path).write_bytes(wav_bytes)
+
+        def _run_and_cleanup() -> None:
+            try:
+                subprocess.run([player, tmp_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, check=False)
+            finally:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+        threading.Thread(target=_run_and_cleanup, daemon=True).start()
+        return True
 
     def synthesize_wav(self, text: str) -> bytes:
         if self._tts_fn is not None:

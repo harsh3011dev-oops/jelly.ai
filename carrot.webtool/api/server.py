@@ -24,7 +24,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from api.voice_video import VoiceVideoService, is_safe_media_url, wav_to_pcm16
+from api.voice_video import VoiceVideoService, compute_lipsync_timeline, is_safe_media_url, wav_to_pcm16
 from config import settings
 from main import NovaOrchestrator
 from safety import SentenceStreamFilter
@@ -51,6 +51,7 @@ class ChatResponse(BaseModel):
     video_audio_url: Optional[str] = None
     tts_audio_url: Optional[str] = None
     tts_pcm_url: Optional[str] = None
+    tts_pi_play_url: Optional[str] = None
 
 
 class VoiceChatResponse(ChatResponse):
@@ -133,6 +134,7 @@ def create_app(
                     video_audio_url=audio_url,
                     tts_audio_url=f"/v1/tts/{tts_id}.wav" if tts_id else None,
                     tts_pcm_url=f"/v1/tts/{tts_id}.pcm" if tts_id else None,
+                    tts_pi_play_url=f"/v1/tts/{tts_id}/play_pi" if tts_id else None,
                 )
             answer = err_msg or "I could not open that video link."
             tts_id = vv.synthesize_and_cache(answer) if want_tts else None
@@ -145,6 +147,7 @@ def create_app(
                 truth_state="ABSTAIN",
                 tts_audio_url=f"/v1/tts/{tts_id}.wav" if tts_id else None,
                 tts_pcm_url=f"/v1/tts/{tts_id}.pcm" if tts_id else None,
+                tts_pi_play_url=f"/v1/tts/{tts_id}/play_pi" if tts_id else None,
             )
 
         verified = orch.process_query(message)
@@ -161,6 +164,7 @@ def create_app(
             truth_state=verified.response_state.value if verified else "ABSTAIN",
             tts_audio_url=f"/v1/tts/{tts_id}.wav" if tts_id else None,
             tts_pcm_url=f"/v1/tts/{tts_id}.pcm" if tts_id else None,
+            tts_pi_play_url=f"/v1/tts/{tts_id}/play_pi" if tts_id else None,
         )
 
     @app.get("/health")
@@ -227,6 +231,21 @@ def create_app(
         if not wav_bytes:
             raise HTTPException(status_code=404, detail="TTS clip not found or expired")
         return Response(content=wav_to_pcm16(wav_bytes), media_type="application/octet-stream")
+
+    @app.get("/v1/tts/{tts_id}/play_pi")
+    def play_tts_on_pi(tts_id: str, fps: int = Query(default=12, ge=4, le=20)) -> Dict[str, Any]:
+        vv = get_voice()
+        wav_bytes = vv.get_cached_tts_wav(tts_id)
+        if not wav_bytes:
+            raise HTTPException(status_code=404, detail="TTS clip not found or expired")
+        lips = compute_lipsync_timeline(wav_bytes, fps=fps)
+        started = vv.play_wav_on_pi_speaker(wav_bytes)
+        return {
+            "playing_on_pi": started,
+            "fps": fps,
+            "lips": lips,
+            "duration_ms": int(len(lips) * 1000 / fps),
+        }
 
     @app.get("/v1/video/frames")
     def stream_video_frames(

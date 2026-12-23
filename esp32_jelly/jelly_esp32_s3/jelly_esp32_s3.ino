@@ -73,9 +73,10 @@ String baseUrl  = DEFAULT_BASE_URL;
 
 uint8_t *recBuf   = nullptr;
 uint8_t *jpgBuf   = nullptr;
-bool     micReady = false;
-bool     spkReady = false;
-bool     tftReady = false;
+bool     micReady    = false;
+bool     spkReady    = false;
+bool     tftReady    = false;
+bool     piAudioMode = true; // Default: Pi Bluetooth speaker + ESP32 TFT lip-sync
 
 enum AvatarState {
   AVATAR_IDLE = 0,
@@ -152,9 +153,10 @@ void drawNoticeOverlay(const String &title, const String &body, uint16_t color) 
 // ── Config & Wi-Fi ────────────────────────────────────────────────────────
 void loadConfig() {
   prefs.begin("jelly", true);
-  wifiSsid = prefs.getString("ssid", "");
-  wifiPass = prefs.getString("pass", "");
-  baseUrl  = prefs.getString("url", DEFAULT_BASE_URL);
+  wifiSsid    = prefs.getString("ssid", "");
+  wifiPass    = prefs.getString("pass", "");
+  baseUrl     = prefs.getString("url", DEFAULT_BASE_URL);
+  piAudioMode = prefs.getBool("pi_audio", true);
   prefs.end();
   baseUrl.trim();
   if (baseUrl.length() == 0) baseUrl = DEFAULT_BASE_URL;
@@ -339,6 +341,51 @@ void playVideoFromUrl(const String &framesPath) {
   showAvatar(AVATAR_IDLE, "JELLY READY", ST77XX_GREEN, true);
 }
 
+// ── Pi Bluetooth Playback + Synchronized ESP32 TFT Lip-Sync ───────────────
+bool playPiSpeakerWithLipSync(const String &piPlayPath) {
+  if (piPlayPath.length() == 0 || baseUrl.length() == 0) return false;
+  String fullUrl = makeFullUrl(piPlayPath);
+  WiFiClient plainClient;
+  WiFiClientSecure tlsClient;
+  HTTPClient http;
+  http.setTimeout(15000);
+  if (!beginHttpUrl(http, plainClient, tlsClient, fullUrl)) return false;
+
+  int code = http.GET();
+  String body = http.getString();
+  http.end();
+  if (code != 200) {
+    Serial.printf("[PI_AUDIO] HTTP %d\n", code);
+    return false;
+  }
+
+  JsonDocument doc;
+  if (deserializeJson(doc, body)) return false;
+  bool started = doc["playing_on_pi"] | false;
+  int fps      = doc["fps"] | 12;
+  String lips  = doc["lips"] | "";
+  if (!started || lips.length() == 0) return false;
+
+  uint32_t frameMs = (uint32_t)max(40, 1000 / max(4, fps));
+  Serial.printf("[PI_AUDIO] Playing on Pi BT speaker (%d frames @ %d fps)...\n", lips.length(), fps);
+  uint32_t tStart = millis();
+  for (size_t i = 0; i < lips.length(); i++) {
+    if (digitalRead(BTN_PTT) == LOW) break;
+    char c = lips.charAt(i);
+    AvatarState target = AVATAR_IDLE;
+    if (c == '2') target = AVATAR_SPEAK;
+    else if (c == '1') target = AVATAR_SMID;
+    showAvatar(target, "SPEAKING (BT)...", 0xF81F);
+    uint32_t nextMs = tStart + (uint32_t)((i + 1) * frameMs);
+    while ((int32_t)(nextMs - millis()) > 0) {
+      if (digitalRead(BTN_PTT) == LOW) break;
+      delay(5);
+    }
+  }
+  showAvatar(AVATAR_IDLE, "JELLY READY", ST77XX_GREEN, true);
+  return true;
+}
+
 // ── Handle JSON Response from /v1/chat or /v1/voice ───────────────────────
 void handleJellyResponse(const String &jsonBody, bool isVoiceResponse) {
   JsonDocument doc;
@@ -351,20 +398,27 @@ void handleJellyResponse(const String &jsonBody, bool isVoiceResponse) {
     return;
   }
 
-  String transcript = doc["transcript"] | "";
-  String answer     = doc["answer"] | "";
-  String route      = doc["route"] | "UNKNOWN";
-  String ttsPcmUrl  = doc["tts_pcm_url"] | "";
-  String framesUrl  = doc["video_frames_url"] | "";
+  String transcript   = doc["transcript"] | "";
+  String answer       = doc["answer"] | "";
+  String route        = doc["route"] | "UNKNOWN";
+  String ttsPcmUrl    = doc["tts_pcm_url"] | "";
+  String ttsPiPlayUrl = doc["tts_pi_play_url"] | "";
+  String framesUrl    = doc["video_frames_url"] | "";
 
   if (isVoiceResponse && transcript.length() > 0) {
     Serial.printf("[YOU]: %s\n", transcript.c_str());
   }
   Serial.printf("[JELLY (%s)]: %s\n", route.c_str(), answer.c_str());
 
-  if (ttsPcmUrl.length() > 0) {
+  bool played = false;
+  if (piAudioMode && ttsPiPlayUrl.length() > 0) {
+    played = playPiSpeakerWithLipSync(ttsPiPlayUrl);
+  }
+  if (!played && ttsPcmUrl.length() > 0) {
     playPcmFromUrl(ttsPcmUrl);
-  } else {
+    played = true;
+  }
+  if (!played) {
     showAvatar(AVATAR_IDLE, route, ST77XX_GREEN, true);
   }
   if (framesUrl.length() > 0) {
@@ -492,15 +546,24 @@ void handleSerialLine(String line) {
     sendTextQuery(line.substring(4), true);
   } else if (line.startsWith("VIDEO ")) {
     sendTextQuery("play video " + line.substring(6), true);
+  } else if (line == "AUDIO_PI") {
+    prefs.begin("jelly", false); prefs.putBool("pi_audio", true); prefs.end();
+    piAudioMode = true;
+    Serial.println("[CFG] Audio output: Raspberry Pi Bluetooth + ESP32 TFT lip-sync");
+  } else if (line == "AUDIO_ESP") {
+    prefs.begin("jelly", false); prefs.putBool("pi_audio", false); prefs.end();
+    piAudioMode = false;
+    Serial.println("[CFG] Audio output: ESP32 MAX98357A speaker");
   } else if (line == "STATUS") {
-    Serial.printf("SSID=%s | WIFI=%s | URL=%s | PSRAM=%d | FREE_PSRAM=%u\n",
+    Serial.printf("SSID=%s | WIFI=%s | AUDIO=%s | URL=%s | PSRAM=%d | FREE_PSRAM=%u\n",
                   wifiSsid.c_str(),
                   WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "DISCONNECTED",
+                  piAudioMode ? "PI_BT" : "ESP32_SPK",
                   baseUrl.c_str(),
                   psramFound() ? 1 : 0,
                   (unsigned)ESP.getFreePsram());
   } else if (line == "HELP") {
-    Serial.println("Commands: SET_WIFI <ssid>|<pass> | SET_URL <url> | ASK <text> | VIDEO <url|topic> | STATUS");
+    Serial.println("Commands: SET_WIFI <ssid>|<pass> | SET_URL <url> | AUDIO_PI | AUDIO_ESP | ASK <text> | VIDEO <url|topic> | STATUS");
   } else {
     sendTextQuery(line, true);
   }
