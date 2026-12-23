@@ -413,6 +413,22 @@ def create_app(
             raise HTTPException(status_code=404, detail="TTS clip not found or expired")
         return Response(content=wav_to_pcm16(wav_bytes), media_type="application/octet-stream")
 
+    @app.get("/v1/tts/next_question/play_pi")
+    def play_next_question_prompt(fps: int = Query(default=12, ge=4, le=20)) -> Dict[str, Any]:
+        vv = get_voice()
+        prompt_audio = vv.get_cached_prompt_audio(NEXT_QUESTION_PROMPT, fps=fps)
+        if prompt_audio is None:
+            return {"playing_on_pi": False, "fps": fps, "lips": "", "duration_ms": 0}
+        wav_bytes, lips = prompt_audio
+        started = vv.play_wav_on_pi_speaker(wav_bytes)
+        return {
+            "playing_on_pi": started,
+            "fps": fps,
+            "lips": lips,
+            "duration_ms": int(len(lips) * 1000 / max(1, fps)),
+            "text": NEXT_QUESTION_PROMPT,
+        }
+
     @app.get("/v1/tts/{tts_id}/play_pi")
     def play_tts_on_pi(tts_id: str, fps: int = Query(default=12, ge=4, le=20)) -> Dict[str, Any]:
         vv = get_voice()
