@@ -97,7 +97,7 @@ class WebContentExtractor:
                         + _up.quote(title_param)
                     )
                     wreq = _ur.Request(api_url, headers={"User-Agent": "PIET-Jelly-CampusAssistant/1.0 (https://www.piet.co.in; local-rag)"})
-                    with _ur.urlopen(wreq, timeout=3.0) as wresp:
+                    with _ur.urlopen(wreq, timeout=5.0) as wresp:
                         wdata = _json.loads(wresp.read().decode("utf-8", errors="ignore"))
                     pages = (wdata.get("query") or {}).get("pages") or {}
                     page = next(iter(pages.values()), {}) if isinstance(pages, dict) else {}
@@ -258,7 +258,7 @@ class WebContentExtractor:
         if not search_results:
             return []
 
-        default_budget = 4.5 if getattr(settings, "LLM_BACKEND", "") == "llama_cpp" else float(getattr(settings, "WEB_TOTAL_BUDGET_SECONDS", 6.0))
+        default_budget = 5.5 if getattr(settings, "LLM_BACKEND", "") == "llama_cpp" else float(getattr(settings, "WEB_TOTAL_BUDGET_SECONDS", 6.0))
         budget = float(total_budget_seconds or default_budget)
         logger.info(f"Extracting {len(search_results)} web pages in parallel (budget={budget:.1f}s)...")
         docs_by_idx = {}

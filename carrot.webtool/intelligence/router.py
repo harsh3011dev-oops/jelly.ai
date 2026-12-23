@@ -344,11 +344,26 @@ class IntelligentQueryRouter:
                 re.IGNORECASE,
             )
         )
+        # Specific external factual lookups (movies, creators, directors, authors, founders, cast, box office, release dates)
+        # MUST route via WEB_SEARCH (INDIA_KB -> qa_memory -> Wikipedia/DDG), never 1.5B parametric memory!
+        is_external_who_or_media_fact = bool(
+            re.search(
+                r"\b(?:who\s+(?:directed|wrote|authored|founded|co-?founded|created|invented|discovered|built|"
+                r"designed|composed|sang|performed|starred|plays|played|voices|voiced|produced|owns|owned|"
+                r"runs|leads|heads|won|defeated|beat|hosted|scored|painted|sculpted)|"
+                r"(?:director|writer|author|creator|founder|co-?founder|producer|composer|cast|star|stars|"
+                r"singer|owner|ceo|coach|captain|mentor|release\s+date|box\s+office|budget|runtime|rating|"
+                r"plot|story|ending|sequel|prequel|trailer|review|collection|gross)\s+of\b|"
+                r"when\s+(?:was|is|did)\s+.+\s+(?:released?|launch(?:ed)?|born|died|founded|built|created|premiered?|announced?|coming\s+out))\b",
+                decision.original_query,
+                re.IGNORECASE,
+            )
+        )
         if decision.tier_source != "TIER_0_RULES" and not signals.has_temporal_trigger:
             decision.is_time_sensitive = False
             if decision.primary_route == RouteType.WEB_SEARCH:
                 q_orig = decision.original_query.strip()
-                is_empirical_entity_or_lookup = is_media_or_rec or bool(
+                is_empirical_entity_or_lookup = is_media_or_rec or is_external_who_or_media_fact or bool(
                     re.search(
                         r"\b(?:who\s+(?:is|was|are|won)|winner\s+of|champions?\s+of|capital\s+of|population\s+of|currency\s+of|"
                         r"(?:last|latest|recent|best|famous|top|first|upcoming|new)\s+(?:work|movie|film|show|song|album|book|series|video|novel|project)s?\s+(?:of|by)|"
@@ -367,10 +382,10 @@ class IntelligentQueryRouter:
                     decision.tier_source = "TIER_2_POLICY_OVERRIDE"
                     decision.reasoning += " [Policy Override: No temporal/news signal -> routed to INTERNAL_LLM / INDIA_KB instead of WEB_SEARCH.]"
 
-        # Policy E (Step 4): Public-figure / external entity / media recommendations MUST NOT resolve from 1.5B parametric memory
+        # Policy E (Step 4): Public-figure / external entity / media facts & recommendations MUST NOT resolve from 1.5B parametric memory
         if decision.primary_route == RouteType.INTERNAL_LLM and not self._has_college_anchor(decision.original_query):
             q_orig = decision.original_query.strip()
-            is_bio_or_entity_q = is_media_or_rec or bool(
+            is_bio_or_entity_q = is_media_or_rec or is_external_who_or_media_fact or bool(
                 re.search(
                     r"(?:^(?:who\s+(?:is|was)\s+(?!you\b|better\b)|tell\s+me\s+about\s+(?!me\b|yourself\b|you\b|us\b|your\b|this\b|that\b).{3,}$|biography\s+of\s+.+)|"
                     r"\b(?:last|latest|recent|best|famous|first)\s+(?:work|movie|film|show|song|album|book|series|video|novel)s?\s+(?:of|by)\b|"

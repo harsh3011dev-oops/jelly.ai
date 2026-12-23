@@ -129,10 +129,12 @@ NEWS_CURRENT_AFFAIRS_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-# Public figures / historical / encyclopedic person queries (Step 4: INDIA_KB -> WEB_SEARCH, never model memory)
+# Public figures / historical / encyclopedic person & creative-credit queries (INDIA_KB -> WEB_SEARCH, never model memory)
 PUBLIC_FIGURE_PATTERN = re.compile(
     r"^(?:who\s+(?:is|was)\s+(?!(?:you|better|worse|there|here|calling|speaking|talking|asking|that|this|the\s+new|the\s+current)\b)"
     r"(?:dr\.?\s+|prof\.?\s+|mr\.?\s+|ms\.?\s+|sir\s+)?[a-z][a-z.'-]*(?:\s+[a-z][a-z.'-]*){0,4}\??$|"
+    r"who\s+(?:directed|wrote|authored|founded|co-?founded|created|invented|discovered|composed|sang|starred\s+in|produced|owns|owned|plays|played|voices|voiced)\s+.+|"
+    r"(?:director|writer|author|creator|founder|producer|composer|cast|release\s+date|box\s+office|budget)\s+of\s+.+|"
     r"(?:tell\s+me\s+about|biography\s+of)\s+[a-z][a-z.'-]*(?:\s+[a-z][a-z.'-]*){0,4}\s+"
     r"(?:career|life|achievements?|biography|legacy|records?|contributions?)\b)",
     re.IGNORECASE,
