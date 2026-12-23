@@ -282,7 +282,7 @@ def create_app(
                 for ev in vv.stream_sentences_pi_audio(sq_vid, fps=fps):
                     yield json.dumps(ev) + "\n"
                 if vid and target_url:
-                    yield json.dumps({"event": "video", "frames_url": f"/v1/video/frames?id={vid}&audio=pi"}) + "\n"
+                    yield json.dumps({"event": "video", "frames_url": f"/v1/video/frames?id={vid}&fps=12&audio=pi"}) + "\n"
                 yield json.dumps({"event": "done", "route": "VIDEO_LINK", "answer": ans_vid}) + "\n"
                 return
 
@@ -434,8 +434,8 @@ def create_app(
         url: Optional[str] = Query(default=None),
         w: int = Query(default=160, ge=64, le=320),
         h: int = Query(default=128, ge=64, le=240),
-        fps: int = Query(default=10, ge=2, le=20),
-        max_seconds: int = Query(default=45, ge=3, le=120),
+        fps: int = Query(default=12, ge=2, le=24),
+        max_seconds: int = Query(default=0, ge=0, le=3600),
         audio: str = Query(default="none"),
         demo: bool = Query(default=False),
     ):

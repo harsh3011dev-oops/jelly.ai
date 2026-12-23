@@ -203,6 +203,7 @@ bool ensureWiFi(uint32_t timeoutMs = 12000) {
   }
   Serial.println();
   if (WiFi.status() == WL_CONNECTED) {
+    WiFi.setSleep(false); // Eliminate modem-sleep latency spikes during live 12fps video streaming
     Serial.printf("[WIFI] Connected! IP=%s\n", WiFi.localIP().toString().c_str());
     ArduinoOTA.setHostname("jelly-esp32");
     ArduinoOTA.onStart([]() {
@@ -307,11 +308,15 @@ void playPcmFromUrl(const String &ttsPcmPath) {
 }
 
 // ── Video Frame Stream Player (Landscape 160x128 ST7735) ──────────────────
-bool readExactBytes(WiFiClient *stream, uint8_t *dst, size_t targetLen, uint32_t timeoutMs = 8000) {
+bool readExactBytes(WiFiClient *stream, uint8_t *dst, size_t targetLen, uint32_t timeoutMs = 12000) {
   size_t got = 0;
   uint32_t t0 = millis();
   while (got < targetLen) {
     if (digitalRead(BTN_PTT) == LOW) return false;
+    while (Serial.available()) {
+      int ch = Serial.read();
+      if (ch == 's' || ch == 'S' || ch == 'q' || ch == 'Q') return false;
+    }
     size_t avail = stream->available();
     if (avail > 0) {
       int n = stream->readBytes(dst + got, min(avail, targetLen - got));
@@ -323,18 +328,22 @@ bool readExactBytes(WiFiClient *stream, uint8_t *dst, size_t targetLen, uint32_t
     }
     if (!stream->connected() && avail == 0) return false;
     if ((millis() - t0) > timeoutMs) return false;
-    delay(2);
+    delay(1);
   }
   return true;
 }
 
 void playVideoFromUrl(const String &framesPath) {
   if (!tftReady || !jpgBuf || framesPath.length() == 0 || baseUrl.length() == 0) return;
+  while (Serial.available()) Serial.read(); // Discard trailing CR/LF before playback
   String fullUrl = makeFullUrl(framesPath);
-  if (piAudioMode && fullUrl.indexOf("audio=") < 0 && fullUrl.indexOf("demo=") < 0) {
-    fullUrl += (fullUrl.indexOf('?') >= 0 ? "&audio=pi" : "?audio=pi");
+  if (fullUrl.indexOf("fps=") < 0) {
+    fullUrl += (fullUrl.indexOf('?') >= 0 ? "&fps=12" : "?fps=12");
   }
-  Serial.printf("[VIDEO] Streaming frames: %s\n", fullUrl.c_str());
+  if (piAudioMode && fullUrl.indexOf("audio=") < 0 && fullUrl.indexOf("demo=") < 0) {
+    fullUrl += "&audio=pi";
+  }
+  Serial.printf("[VIDEO] Streaming frames (hold BOOT or send 'q' to stop): %s\n", fullUrl.c_str());
   showAvatar(AVATAR_THINK, "LOADING VIDEO...", ST77XX_MAGENTA, true);
 
   WiFiClient plainClient;
@@ -362,16 +371,16 @@ void playVideoFromUrl(const String &framesPath) {
   uint32_t framesRendered = 0;
 
   while (http.connected() || stream->available()) {
-    if (digitalRead(BTN_PTT) == LOW || Serial.available()) break;
+    if (digitalRead(BTN_PTT) == LOW) break;
     uint8_t hdr[4];
-    uint32_t hdrTimeout = (framesRendered == 0) ? 16000 : 8000;
+    uint32_t hdrTimeout = (framesRendered == 0) ? 20000 : 12000;
     if (!readExactBytes(stream, hdr, 4, hdrTimeout)) break;
     uint32_t frameLen = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) | ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
     if (frameLen == 0 || frameLen > MAX_JPG_FRAME_LEN) break;
-    if (!readExactBytes(stream, jpgBuf, frameLen, 8000)) break;
+    if (!readExactBytes(stream, jpgBuf, frameLen, 12000)) break;
     TJpgDec.drawJpg(0, 0, jpgBuf, frameLen);
     framesRendered++;
-    if ((framesRendered % 20) == 0) {
+    if ((framesRendered % 60) == 0) {
       ArduinoOTA.handle();
     }
   }
@@ -921,7 +930,7 @@ void setup() {
   // IMPORTANT: Use INITR_BLACKTAB (0x02), NOT INITR_REDTAB (0x01 == INITR_144GREENTAB in Adafruit_ST7735,
   // which clips the display to 128x128 leaving a 32px static strip and swaps Red/Blue via BGR mode).
   tft.initR(INITR_BLACKTAB);
-  tft.setSPISpeed(27000000);
+  tft.setSPISpeed(32000000);
   tft.setRotation(1); // Landscape 160x128 upright on OceanLabz Expansion PCB (RGB order, full 160x128)
   tft.fillScreen(ST77XX_BLACK);
   TJpgDec.setJpgScale(1);

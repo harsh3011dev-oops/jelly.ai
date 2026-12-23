@@ -543,6 +543,7 @@ class VoiceVideoService:
                 args += ["-user_agent", user_agent]
             if ".m3u8" not in media_url.lower():
                 args += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2"]
+        args += ["-probesize", "500k", "-analyzeduration", "1000000"]
         return args
 
     def stream_esp32_frames(
@@ -550,8 +551,8 @@ class VoiceVideoService:
         source_url: str,
         width: int = 160,
         height: int = 128,
-        fps: int = 10,
-        max_seconds: int = 45,
+        fps: int = 12,
+        max_seconds: int = 0,
         play_pi_audio: bool = False,
         demo: bool = False,
         pre_video_url: Optional[str] = None,
@@ -565,16 +566,18 @@ class VoiceVideoService:
 
         w = max(64, min(320, int(width)))
         h = max(64, min(240, int(height)))
-        r = max(2, min(20, int(fps)))
-        dur = max(3, min(120, int(max_seconds)))
+        r = max(2, min(24, int(fps)))
+        # max_seconds <= 0 means stream the full video cleanly (safety ceiling 30 min = 1800s)
+        dur = 1800 if int(max_seconds) <= 0 else max(3, min(3600, int(max_seconds)))
 
         if demo:
+            demo_dur = 12 if int(max_seconds) <= 0 else min(dur, 120)
             cmd = [
                 ffmpeg, "-loglevel", "error", "-re",
                 "-f", "lavfi", "-i", f"testsrc2=size={w}x{h}:rate={r}",
-                "-t", str(min(dur, 12)),
+                "-t", str(demo_dur),
                 "-pix_fmt", "yuvj420p",
-                "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "7", "pipe:1",
+                "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "8", "pipe:1",
             ]
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             try:
@@ -600,23 +603,22 @@ class VoiceVideoService:
             return
 
         ua = (http_headers or {}).get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-        cmd = [ffmpeg, "-loglevel", "error", "-re"]
+        cmd = [ffmpeg, "-loglevel", "error", "-threads", "2", "-fflags", "+nobuffer", "-flags", "low_delay", "-re"]
         cmd += self._ffmpeg_input_args(media_url, user_agent=ua)
         cmd += [
             "-i",
             media_url,
+            "-an",
             "-t",
             str(dur),
             "-vf",
-            f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,format=yuvj420p",
-            "-r",
-            str(r),
+            f"fps={r},scale={w}:{h}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,format=yuvj420p",
             "-f",
             "image2pipe",
             "-vcodec",
             "mjpeg",
             "-q:v",
-            "8",
+            "10",
             "pipe:1",
         ]
         audio_ff = None
@@ -625,7 +627,7 @@ class VoiceVideoService:
             aud_src = audio_url or media_url
             player = shutil.which("pw-play") or shutil.which("paplay") or shutil.which("aplay")
             if player and is_safe_media_url(aud_src):
-                acmd = [ffmpeg, "-loglevel", "error", "-re"]
+                acmd = [ffmpeg, "-loglevel", "error", "-fflags", "+nobuffer", "-re"]
                 acmd += self._ffmpeg_input_args(aud_src, user_agent=ua)
                 acmd += ["-i", aud_src, "-t", str(dur), "-vn", "-f", "wav", "-ac", "1", "-ar", "22050", "pipe:1"]
                 audio_ff = subprocess.Popen(acmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
