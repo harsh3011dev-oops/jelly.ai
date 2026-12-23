@@ -262,15 +262,16 @@ class MediaAgent:
         acmd += ["-i", aud_src, "-t", str(max_seconds), "-vn", "-f", "wav", "-ac", "1", "-ar", "22050", "pipe:1"]
 
         try:
-            audio_ff = subprocess.Popen(acmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            audio_ff = subprocess.Popen(acmd, stdout=subprocess.PIPE, stderr=None)
             play_args = [player, "-"] if os.path.basename(player) != "aplay" else [player, "-q", "-"]
-            audio_play = subprocess.Popen(play_args, stdin=audio_ff.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            audio_play = subprocess.Popen(play_args, stdin=audio_ff.stdout, stdout=subprocess.DEVNULL, stderr=None)
             if audio_ff.stdout is not None:
                 audio_ff.stdout.close()
             self.voice._register_video_proc(audio_ff)
             self.voice._register_video_proc(audio_play)
             return True
-        except Exception:
+        except Exception as exc:
+            print(f"[MUSIC_ERR] {exc}")
             return False
 
     def plan_with_llm(self, query: str, llm_adapter: Any) -> Tuple[str, str]:

@@ -379,15 +379,28 @@ def create_app(
 
             mres = media.handle_query(
                 active_query,
-                allow_music_playback=True,
+                allow_music_playback=False,
                 llm_adapter=None,
             )
             if mres.handled:
+                if mres.route == "MUSIC_PLAY" and mres.title:
+                    mres.answer = f"Playing {mres.title}."
                 sq_m: queue.Queue = queue.Queue()
                 sq_m.put(mres.answer)
                 sq_m.put(None)
                 for ev in vv.stream_sentences_pi_audio(sq_m, fps=fps):
                     yield json.dumps(ev) + "\n"
+                if mres.route == "MUSIC_PLAY" and mres.action:
+                    vid_id = mres.action.get("id")
+                    entry = vv.get_video(vid_id) if vid_id else None
+                    if entry and entry.get("url"):
+                        started = media._start_music_on_pi(
+                            entry["url"],
+                            pre_audio_url=entry.get("audio_url"),
+                            http_headers=entry.get("headers"),
+                        )
+                        if not started:
+                            print(f"[MUSIC_ERR] Failed to start Pi audio playback for {entry.get('url')}")
                 if mres.frames_url:
                     yield json.dumps({"event": "video", "frames_url": mres.frames_url}) + "\n"
                 yield json.dumps({"event": "done", "route": mres.route, "answer": mres.answer}) + "\n"
