@@ -187,6 +187,8 @@ class NovaOrchestrator:
         self.enable_college_grounding_guard: bool = True
         self._last_guard_fired: bool = False
         self._suppress_stream_print: bool = False
+        self._stream_token_cb = None
+        self._allow_live_token_cb: bool = False
         self._original_detail_hint: bool = False
         self.fixed_replies_i18n = load_fixed_replies_i18n()
         self.translator_mode = translator_mode
@@ -229,6 +231,11 @@ class NovaOrchestrator:
         tokens = []
         for token in self.synthesizer.stream(prompt_text, **kwargs):
             tokens.append(token)
+            if self._stream_token_cb is not None and self._allow_live_token_cb:
+                try:
+                    self._stream_token_cb(token)
+                except Exception:
+                    pass
             if not self._suppress_stream_print:
                 sys.stdout.write(token)
                 sys.stdout.flush()
@@ -595,14 +602,18 @@ class NovaOrchestrator:
                     else "Continue the conversation naturally in 1 to 3 clear spoken sentences."
                 )
                 gen_query = f"Recent conversation:\n{hist_lines}\n\nCurrent follow-up: {effective_query}\n{depth_note}"
-            raw_gen = self._generate_with_output_guard(
-                gen_query,
-                system_prompt=internal_prompt,
-                temperature=temp,
-                max_tokens=max_toks,
-                repetition_penalty=rep,
-                user_query=effective_query,
-            )
+            self._allow_live_token_cb = True
+            try:
+                raw_gen = self._generate_with_output_guard(
+                    gen_query,
+                    system_prompt=internal_prompt,
+                    temperature=temp,
+                    max_tokens=max_toks,
+                    repetition_penalty=rep,
+                    user_query=effective_query,
+                )
+            finally:
+                self._allow_live_token_cb = False
             raw_response = self.output_filter.check(raw_gen).text
             # Prevent false crisis/counselor lectures on benign casual chat (e.g., "I am feeling bored")
             if (

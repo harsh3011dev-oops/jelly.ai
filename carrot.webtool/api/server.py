@@ -29,6 +29,7 @@ from api.voice_video import (
     clean_text_for_tts,
     compute_lipsync_timeline,
     is_safe_media_url,
+    split_ready_tts_chunks,
     wav_to_pcm16,
 )
 from config import settings
@@ -224,6 +225,125 @@ def create_app(
 
         res = _run_chat_turn(transcript, want_tts=tts)
         return VoiceChatResponse(transcript=transcript, **res.model_dump())
+
+    @app.post("/v1/voice/stream")
+    async def voice_chat_stream(
+        request: Request,
+        sample_rate: int = Query(default=16000, ge=8000, le=48000),
+        fps: int = Query(default=12, ge=4, le=20),
+    ):
+        """
+        Real-time streaming voice endpoint (NDJSON):
+        - Runs STT immediately -> emits `transcript`
+        - Streams completed sentences from LLM directly into Kokoro TTS + Pi Bluetooth
+          while LLM is still generating the rest of the answer, yielding `speak` + `lips`
+          frames per sentence for minimal latency.
+        """
+        import queue
+        import re as _re
+        import threading
+
+        vv = get_voice()
+        orch = get_orch()
+        raw_body = await request.body()
+        if not raw_body:
+            raise HTTPException(status_code=400, detail="Empty audio payload")
+
+        try:
+            transcript = vv.transcribe(raw_body, sample_rate=sample_rate)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=501, detail=str(exc)) from exc
+
+        def ndjson_gen():
+            if not transcript:
+                yield json.dumps({"event": "transcript", "text": ""}) + "\n"
+                yield json.dumps({"event": "done", "route": "STT_EMPTY", "answer": ""}) + "\n"
+                return
+
+            yield json.dumps({"event": "transcript", "text": transcript}) + "\n"
+
+            is_vid, vid, target_url, err_msg = vv.resolve_video_query(transcript)
+            if is_vid:
+                sq_vid: queue.Queue = queue.Queue()
+                ans_vid = (
+                    f"Playing video on Jelly display from {target_url}."
+                    if (vid and target_url)
+                    else (err_msg or "I could not open that video link.")
+                )
+                sq_vid.put(ans_vid)
+                sq_vid.put(None)
+                for ev in vv.stream_sentences_pi_audio(sq_vid, fps=fps):
+                    yield json.dumps(ev) + "\n"
+                if vid and target_url:
+                    yield json.dumps({"event": "video", "frames_url": f"/v1/video/frames?id={vid}"}) + "\n"
+                yield json.dumps({"event": "done", "route": "VIDEO_LINK", "answer": ans_vid}) + "\n"
+                return
+
+            sentence_q: queue.Queue = queue.Queue()
+            state_box: Dict[str, Any] = {
+                "buf": "",
+                "emitted_any": False,
+                "first_checked": False,
+                "abstain_deferred": False,
+                "route": "UNKNOWN",
+                "answer": "",
+            }
+            _refusal_prefix_re = _re.compile(
+                r"^(?:i\s+(?:cannot|can't|am\s+sorry|don't\s+have|do\s+not\s+have|don't\s+see)|"
+                r"as\s+an\s+ai|i\s+lack|i\s+was\s+not\s+trained)",
+                _re.IGNORECASE,
+            )
+
+            def _on_token(tok: str) -> None:
+                if state_box["abstain_deferred"]:
+                    return
+                state_box["buf"] += tok
+                chunks, rem = split_ready_tts_chunks(state_box["buf"])
+                if not chunks:
+                    return
+                if not state_box["first_checked"]:
+                    state_box["first_checked"] = True
+                    if _refusal_prefix_re.match(chunks[0]):
+                        state_box["abstain_deferred"] = True
+                        return
+                state_box["buf"] = rem
+                for ch in chunks:
+                    state_box["emitted_any"] = True
+                    sentence_q.put(ch)
+
+            def _run_orch() -> None:
+                prev_cb = getattr(orch, "_stream_token_cb", None)
+                orch._stream_token_cb = _on_token
+                try:
+                    verified = orch.process_query(transcript)
+                    meta = getattr(orch, "last_meta", {}) or {}
+                    state_box["route"] = str(meta.get("route") or "UNKNOWN")
+                    final_ans = verified.final_text if verified else ""
+                    state_box["answer"] = final_ans
+
+                    if not state_box["emitted_any"]:
+                        # Fast path (Identity/College/Web/deferred retry): speak full cleaned answer sentence by sentence
+                        cleaned = clean_text_for_tts(final_ans)
+                        parts, tail = split_ready_tts_chunks(cleaned, min_sentence_chars=6, clause_flush_chars=80)
+                        for p in parts:
+                            sentence_q.put(p)
+                        if tail.strip():
+                            sentence_q.put(tail.strip())
+                    else:
+                        # Emit trailing clause left in streaming buffer
+                        rem_clean = clean_text_for_tts(state_box["buf"])
+                        if rem_clean:
+                            sentence_q.put(rem_clean)
+                finally:
+                    orch._stream_token_cb = prev_cb
+                    sentence_q.put(None)
+
+            threading.Thread(target=_run_orch, daemon=True).start()
+            for ev in vv.stream_sentences_pi_audio(sentence_q, fps=fps):
+                yield json.dumps(ev) + "\n"
+            yield json.dumps({"event": "done", "route": state_box["route"], "answer": state_box["answer"]}) + "\n"
+
+        return StreamingResponse(ndjson_gen(), media_type="application/x-ndjson")
 
     @app.get("/v1/tts/{tts_id}.wav")
     def get_tts_wav(tts_id: str) -> Response:

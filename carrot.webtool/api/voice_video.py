@@ -95,6 +95,34 @@ def clean_text_for_tts(text: str) -> str:
     return re.sub(r"\s+", " ", joined).strip()
 
 
+_SENTENCE_SPLIT_RE = re.compile(r"(.+?(?:[.!?]+(?:\s+|$)|\n+))", re.DOTALL)
+_CLAUSE_SPLIT_RE = re.compile(r"(.+?[,;:]\s+)", re.DOTALL)
+
+
+def split_ready_tts_chunks(buf: str, min_sentence_chars: int = 18, clause_flush_chars: int = 55) -> Tuple[list[str], str]:
+    """Extract speakable completed sentences (or long clauses) from streaming LLM text."""
+    ready: list[str] = []
+    rem = buf
+    while True:
+        m = _SENTENCE_SPLIT_RE.match(rem)
+        if m and len(m.group(1).strip()) >= min_sentence_chars:
+            cleaned = clean_text_for_tts(m.group(1))
+            if cleaned:
+                ready.append(cleaned)
+            rem = rem[m.end() :]
+            continue
+        if len(rem) >= clause_flush_chars:
+            mc = _CLAUSE_SPLIT_RE.match(rem)
+            if mc and len(mc.group(1).strip()) >= 24:
+                cleaned = clean_text_for_tts(mc.group(1))
+                if cleaned:
+                    ready.append(cleaned)
+                rem = rem[mc.end() :]
+                continue
+        break
+    return ready, rem
+
+
 def pcm16_to_wav(pcm_bytes: bytes, sample_rate: int = 16000, channels: int = 1) -> bytes:
     """Wrap raw signed 16-bit little-endian PCM into a standard WAV container."""
     buf = io.BytesIO()
@@ -456,30 +484,104 @@ class VoiceVideoService:
     def get_cached_tts_wav(self, tts_id: str) -> Optional[bytes]:
         return self._tts_cache.get(tts_id)
 
-    def play_wav_on_pi_speaker(self, wav_bytes: bytes) -> bool:
-        """Play WAV asynchronously on Pi default output (Bluetooth / PipeWire / ALSA)."""
+    def start_wav_playback_process(self, wav_bytes: bytes) -> Optional[Tuple[subprocess.Popen, str]]:
+        """Spawn non-blocking Pi speaker playback (Bluetooth / PipeWire / ALSA) and return (proc, tmp_path)."""
         import tempfile
-        import threading
 
         player = shutil.which("pw-play") or shutil.which("paplay") or shutil.which("aplay")
         if not player or not wav_bytes:
-            return False
-
+            return None
         fd, tmp_path = tempfile.mkstemp(prefix="jelly_tts_", suffix=".wav")
         os.close(fd)
         Path(tmp_path).write_bytes(wav_bytes)
+        proc = subprocess.Popen([player, tmp_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return proc, tmp_path
 
-        def _run_and_cleanup() -> None:
+    @staticmethod
+    def _cleanup_playback(proc: Optional[subprocess.Popen], tmp_path: Optional[str]) -> None:
+        if proc is not None:
             try:
-                subprocess.run([player, tmp_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, check=False)
-            finally:
+                proc.wait(timeout=120)
+            except Exception:
                 try:
-                    os.unlink(tmp_path)
-                except OSError:
+                    proc.kill()
+                except Exception:
                     pass
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
-        threading.Thread(target=_run_and_cleanup, daemon=True).start()
+    def play_wav_on_pi_speaker(self, wav_bytes: bytes) -> bool:
+        """Play WAV asynchronously on Pi default output (Bluetooth / PipeWire / ALSA)."""
+        import threading
+
+        started = self.start_wav_playback_process(wav_bytes)
+        if not started:
+            return False
+        proc, tmp_path = started
+        threading.Thread(target=self._cleanup_playback, args=(proc, tmp_path), daemon=True).start()
         return True
+
+    def stream_sentences_pi_audio(
+        self,
+        sentence_q: Any,
+        fps: int = 12,
+    ) -> Iterator[Dict[str, Any]]:
+        """
+        Pre-synthesize sentences from `sentence_q` (terminated by None), play them
+        sequentially on Pi Bluetooth speaker with zero overlap, and yield lip-sync
+        events immediately when each sentence starts playing.
+        """
+        import queue
+        import threading
+
+        synth_q: queue.Queue = queue.Queue(maxsize=4)
+
+        def _synth_worker() -> None:
+            while True:
+                item = sentence_q.get()
+                if item is None:
+                    synth_q.put(None)
+                    break
+                text = clean_text_for_tts(item)
+                if not text:
+                    continue
+                try:
+                    wav_bytes = self.synthesize_wav(text)
+                    lips = compute_lipsync_timeline(wav_bytes, fps=fps)
+                    synth_q.put((text, wav_bytes, lips))
+                except Exception:
+                    continue
+
+        threading.Thread(target=_synth_worker, daemon=True).start()
+
+        prev_proc: Optional[subprocess.Popen] = None
+        prev_path: Optional[str] = None
+        try:
+            while True:
+                ready = synth_q.get()
+                if ready is None:
+                    break
+                text, wav_bytes, lips = ready
+                if prev_proc is not None:
+                    self._cleanup_playback(prev_proc, prev_path)
+                    prev_proc, prev_path = None, None
+                started = self.start_wav_playback_process(wav_bytes)
+                if started:
+                    prev_proc, prev_path = started
+                yield {
+                    "event": "speak",
+                    "playing_on_pi": started is not None,
+                    "fps": fps,
+                    "lips": lips,
+                    "duration_ms": int(len(lips) * 1000 / max(1, fps)),
+                    "text": text,
+                }
+        finally:
+            if prev_proc is not None:
+                self._cleanup_playback(prev_proc, prev_path)
 
     def synthesize_wav(self, text: str) -> bytes:
         if self._tts_fn is not None:

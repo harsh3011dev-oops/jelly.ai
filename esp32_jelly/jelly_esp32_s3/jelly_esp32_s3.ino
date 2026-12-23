@@ -355,6 +355,25 @@ void playVideoFromUrl(const String &framesPath) {
 }
 
 // ── Pi Bluetooth Playback + Synchronized ESP32 TFT Lip-Sync ───────────────
+void playLipString(const String &lips, int fps) {
+  if (lips.length() == 0) return;
+  uint32_t frameMs = (uint32_t)max(40, 1000 / max(4, fps));
+  uint32_t tStart = millis();
+  for (size_t i = 0; i < lips.length(); i++) {
+    if (digitalRead(BTN_PTT) == LOW) break;
+    char c = lips.charAt(i);
+    AvatarState target = AVATAR_IDLE;
+    if (c == '2') target = AVATAR_SPEAK;
+    else if (c == '1') target = AVATAR_SMID;
+    showAvatar(target, "SPEAKING (BT)...", 0xF81F);
+    uint32_t nextMs = tStart + (uint32_t)((i + 1) * frameMs);
+    while ((int32_t)(nextMs - millis()) > 0) {
+      if (digitalRead(BTN_PTT) == LOW) break;
+      delay(5);
+    }
+  }
+}
+
 bool playPiSpeakerWithLipSync(const String &piPlayPath) {
   if (piPlayPath.length() == 0 || baseUrl.length() == 0) return false;
   String fullUrl = makeFullUrl(piPlayPath);
@@ -379,23 +398,9 @@ bool playPiSpeakerWithLipSync(const String &piPlayPath) {
   String lips  = doc["lips"] | "";
   if (!started || lips.length() == 0) return false;
 
-  uint32_t frameMs = (uint32_t)max(40, 1000 / max(4, fps));
   Serial.printf("[PI_AUDIO] Playing on Pi BT speaker (%d frames @ %d fps)...\n", lips.length(), fps);
-  uint32_t tStart = millis();
-  for (size_t i = 0; i < lips.length(); i++) {
-    if (digitalRead(BTN_PTT) == LOW) break;
-    char c = lips.charAt(i);
-    AvatarState target = AVATAR_IDLE;
-    if (c == '2') target = AVATAR_SPEAK;
-    else if (c == '1') target = AVATAR_SMID;
-    showAvatar(target, "SPEAKING (BT)...", 0xF81F);
-    uint32_t nextMs = tStart + (uint32_t)((i + 1) * frameMs);
-    while ((int32_t)(nextMs - millis()) > 0) {
-      if (digitalRead(BTN_PTT) == LOW) break;
-      delay(5);
-    }
-  }
-  showAvatar(AVATAR_IDLE, "JELLY READY", ST77XX_GREEN, true);
+  playLipString(lips, fps);
+  showAvatar(AVATAR_IDLE, alwaysListen ? "READY (SPEAK)" : "JELLY READY", ST77XX_GREEN, true);
   return true;
 }
 
@@ -520,6 +525,66 @@ void postVoiceBufferAndRespond(size_t recordedBytes) {
   WiFiClientSecure tlsClient;
   HTTPClient http;
   http.setTimeout(60000);
+
+  if (piAudioMode) {
+    http.useHTTP10(true);
+    String url = baseUrl + "/v1/voice/stream?sample_rate=" + String(AUDIO_SAMPLE_RATE) + "&fps=12";
+    if (!beginHttpUrl(http, plainClient, tlsClient, url)) return;
+    http.addHeader("Content-Type", "application/octet-stream");
+    int code = http.POST(recBuf, recordedBytes);
+    if (code == 200) {
+      WiFiClient *stream = http.getStreamPtr();
+      String videoFramesUrl = "";
+      uint32_t lastActivity = millis();
+      while (http.connected() || stream->available()) {
+        if (!stream->available()) {
+          if (millis() - lastActivity > 35000) break;
+          delay(5);
+          continue;
+        }
+        String line = stream->readStringUntil('\n');
+        lastActivity = millis();
+        line.trim();
+        if (!line.startsWith("{")) continue;
+
+        JsonDocument doc;
+        if (deserializeJson(doc, line)) continue;
+        String ev = doc["event"] | "";
+        if (ev == "transcript") {
+          String txt = doc["text"] | "";
+          if (txt.length() > 0) Serial.printf("[YOU]: %s\n", txt.c_str());
+        } else if (ev == "speak") {
+          int fps     = doc["fps"] | 12;
+          String lips = doc["lips"] | "";
+          String txt  = doc["text"] | "";
+          if (txt.length() > 0) Serial.printf("[JELLY SAY]: %s\n", txt.c_str());
+          playLipString(lips, fps);
+        } else if (ev == "video") {
+          videoFramesUrl = doc["frames_url"] | "";
+        } else if (ev == "done") {
+          String r = doc["route"] | "";
+          if (r != "STT_EMPTY") {
+            Serial.printf("[JELLY DONE (%s)]\n", r.c_str());
+          }
+          break;
+        }
+      }
+      http.end();
+      if (videoFramesUrl.length() > 0) {
+        playVideoFromUrl(videoFramesUrl);
+      } else {
+        showAvatar(AVATAR_IDLE, alwaysListen ? "READY (SPEAK)" : "JELLY READY", ST77XX_GREEN, true);
+      }
+      delay(200);
+      drainMicBuffer(280);
+      lastBlinkCycleMs = millis();
+      return;
+    }
+    String errResp = http.getString();
+    http.end();
+    Serial.printf("[VOICE_STREAM] HTTP %d -> fallback /v1/voice: %s\n", code, errResp.c_str());
+  }
+
   String url = baseUrl + "/v1/voice?sample_rate=" + String(AUDIO_SAMPLE_RATE) + "&tts=1";
   if (!beginHttpUrl(http, plainClient, tlsClient, url)) return;
   http.addHeader("Content-Type", "application/octet-stream");
