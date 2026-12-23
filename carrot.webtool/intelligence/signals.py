@@ -73,7 +73,8 @@ DOCUMENT_PATTERN = re.compile(
 )
 
 COLLEGE_PATTERN = re.compile(
-    r"(\b(?:piet|piety|peit)\b|panipat\s+institute|samalkha|kurukshetra\s+university|\bnaac\b|\bnba\b|"
+    r"(\b(?:piet|piety|peit|piate|piete|biat|biet|pait)\b|\bp\.?\s*i\.?\s*e\.?\s*t\.?\b|"
+    r"\bpani\s*(?:pat|path|put|pet|pt)\s+(?:institute|eng[a-z]*|college)\b|panipat\s+institute|samalkha|kurukshetra\s+university|\bnaac\b|\bnba\b|"
     r"\b(?:dp|sd|sm)\s+sir\b|"
     r"\b(?:prof\.?\s*)?(?:dr\.?\s*)?(?:"
     r"dev[ae]ndra\s+prasad|basant\s+(?:kumar\s+)?verma|shakti\s+(?:arora|kumar)|"

@@ -75,6 +75,18 @@ def normalize_query(query: str) -> str:
     for pattern, replacement in fused_pairs:
         text = re.sub(pattern, replacement, text, flags=re.IGNORECASE)
 
+    # 2.5 Campus phonetic & typo cleanup (keeps PIET / Panipat Institute routing reliable from voice STT)
+    text = re.sub(r"\bpani\s*(?:pat|path|put|pet|pt)\b", "Panipat", text, flags=re.IGNORECASE)
+    text = re.sub(r"\beng(?:err?ing|inerr?ing|inering|ineerng|ineernig)\b", "Engineering", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bp\.?\s*i\.?\s*e\.?\s*t\.?\b", "PIET", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b(?:pi\s+at|pie\s+it|pi\s+it|piate|piete|pyat|biet|biat|pait|peit|piety)\b", "PIET", text, flags=re.IGNORECASE)
+    if re.search(
+        r"\b(?:chairman|hod|director|principal|faculty|department|college|campus|institute|fees?|hostel|bus|admission|placement|tayal|panipat|samalkha|btech|cse|aiml)\b",
+        text,
+        re.IGNORECASE,
+    ) or re.search(r"\b(?:tell\s+me\s+about|about|who\s+is|in|of|at|from)\s+(?:bite|pate|peat|pete|byte|bight|payet|paet)\b", text, re.IGNORECASE):
+        text = re.sub(r"\b(?:bite|pate|peat|pete|byte|bight|payet|paet)\b", "PIET", text, flags=re.IGNORECASE)
+
     # 3. Clean up multiple spaces
     text = re.sub(r"\s+", " ", text).strip()
     return text
@@ -144,7 +156,7 @@ class IntelligentQueryRouter:
         if COLLEGE_PATTERN.search(query):
             return True
         if re.search(
-            r"\b(piet|piety|peit|panipat\s+institute|samalkha|kurukshetra\s+university|college|campus|"
+            r"\b(piet|piety|peit|piate|piete|biat|biet|pait|panipat\s+(?:institute|engineering|college)|samalkha|kurukshetra\s+university|college|campus|"
             r"hod|department|departm[a-z]*|faculty|facult[a-z]*|syllabus|timetable|datesheet|"
             r"hostel|hostle|fees?|tuition|scholarship|admission|placement|semester|naac|nba|"
             r"aicte|b\.?tech|m\.?tech|b\.?pharm|mba|mca|bba|bca|library|canteen|intake|seats)\b",

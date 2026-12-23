@@ -132,6 +132,42 @@ _STT_NOISE_PHRASES = {
 }
 
 
+_CAMPUS_WHISPER_PROMPT = (
+    "PIET, Panipat Institute of Engineering and Technology, Samalkha, Kurukshetra University, "
+    "BTech, CSE, AIML, HOD, Chairman Hari Om Tayal, Rakesh Tayal, Shubham Tayal, "
+    "Jelly, CSK, Chennai Super Kings, IPL."
+)
+
+_CAMPUS_CTX_WORDS = (
+    r"chairman|hod|director|principal|professor|faculty|department|college|campus|institute|"
+    r"fees?|tuition|hostel|bus|transport|admission|placement|syllabus|timetable|datesheet|"
+    r"calendar|library|canteen|notice|scholarship|btech|mtech|mba|mca|bba|bca|cse|aiml|aids|ece|"
+    r"tayal|panipat|samalkha|kuk|kurukshetra|naac|nba|aicte|seats?|intake|branch(?:es)?"
+)
+
+
+def normalize_campus_transcript(text: str) -> str:
+    """Fix common Whisper tiny.en mishearings of 'PIET' and 'Panipat Institute of Engineering'."""
+    out = (text or "").strip()
+    if not out:
+        return ""
+    # Common spelling variants for Panipat & Engineering
+    out = re.sub(r"\bpani\s*(?:pat|path|put|pet|pt)\b", "Panipat", out, flags=re.IGNORECASE)
+    out = re.sub(r"\beng(?:err?ing|inerr?ing|inering|ineerng|ineernig)\b", "Engineering", out, flags=re.IGNORECASE)
+    # Unambiguous spoken spellings of PIET
+    out = re.sub(r"\bp\.?\s*i\.?\s*e\.?\s*t\.?\b", "PIET", out, flags=re.IGNORECASE)
+    out = re.sub(r"\b(?:pi\s+at|pie\s+it|pi\s+it|piate|piete|pyat|biet|biat|pait|peit|piety)\b", "PIET", out, flags=re.IGNORECASE)
+    # Context-guarded phonetic confusions ('bite', 'pate', 'peat', 'pete', 'byte', 'bight', 'payet', 'paet')
+    # Only rewrite when a college/campus word appears in the same utterance so normal English stays untouched.
+    if re.search(rf"\b(?:{_CAMPUS_CTX_WORDS})\b", out, re.IGNORECASE) or re.search(
+        r"\b(?:tell\s+me\s+about|about|who\s+is|in|of|at|from)\s+(?:bite|pate|peat|pete|byte|bight|payet|paet)\b",
+        out,
+        re.IGNORECASE,
+    ):
+        out = re.sub(r"\b(?:bite|pate|peat|pete|byte|bight|payet|paet)\b", "PIET", out, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", out).strip()
+
+
 def is_clear_transcript(text: str) -> bool:
     """Reject Whisper silence hallucinations and noisy single-word fragments."""
     cleaned = re.sub(r"[^a-z0-9\s]", " ", (text or "").lower())
@@ -474,6 +510,7 @@ class VoiceVideoService:
         segments, _ = self._whisper_model.transcribe(
             audio_f32,
             beam_size=1,
+            initial_prompt=_CAMPUS_WHISPER_PROMPT,
             vad_filter=True,
             vad_parameters={"min_speech_duration_ms": 200, "min_silence_duration_ms": 450, "threshold": 0.50},
             condition_on_previous_text=False,
@@ -490,7 +527,7 @@ class VoiceVideoService:
             if getattr(seg, "compression_ratio", 1.0) > 2.4:
                 continue
             kept.append(txt)
-        final_text = " ".join(kept).strip()
+        final_text = normalize_campus_transcript(" ".join(kept).strip())
         return final_text if is_clear_transcript(final_text) else ""
 
     # ── TTS ────────────────────────────────────────────────────────────────
