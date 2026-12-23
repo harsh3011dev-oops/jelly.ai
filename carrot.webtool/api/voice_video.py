@@ -505,7 +505,7 @@ class VoiceVideoService:
             raise RuntimeError("STT unavailable: install faster-whisper (see requirements-voice.txt).") from exc
 
         if self._whisper_model is None:
-            model_name = os.getenv("JELLY_STT_MODEL", "tiny.en")
+            model_name = os.getenv("JELLY_STT_MODEL", "base.en")
             self._whisper_model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=4)
 
         import numpy as np
@@ -519,9 +519,15 @@ class VoiceVideoService:
         if rms < 0.010 or peak < 0.055:
             return ""
 
+        # Gentle peak normalization for INMP441 mic so quiet/medium distance English speech decodes cleanly
+        if 0.055 <= peak < 0.55:
+            gain = min(6.0, 0.55 / peak)
+            audio_f32 = np.clip(audio_f32 * gain, -1.0, 1.0).astype(np.float32)
+
         segments, _ = self._whisper_model.transcribe(
             audio_f32,
-            beam_size=1,
+            beam_size=2,
+            language="en",
             initial_prompt=_CAMPUS_WHISPER_PROMPT,
             vad_filter=True,
             vad_parameters={"min_speech_duration_ms": 200, "min_silence_duration_ms": 450, "threshold": 0.50},
