@@ -17,7 +17,6 @@ import shutil
 import struct
 import subprocess
 import sys
-import threading
 import time
 import uuid
 import wave
@@ -34,63 +33,6 @@ VIDEO_PLAY_RE = re.compile(
     r"|\bopen\s+(?:this\s+|the\s+)?(?:link|url)\b",
     re.IGNORECASE,
 )
-
-
-VIDEO_STOP_RE = re.compile(
-    r"^\s*(?:please\s+|hey\s+jelly\s+|jelly\s+|ok(?:ay)?\s+)*"
-    r"(?:(?:stop|pause|close|cancel|exit|end|quit|turn\s+off|shut\s+off)\s+"
-    r"(?:this\s+|the\s+|my\s+|that\s+)?(?:video|youtube|clip|movie|stream|playback|playing|it|now)|"
-    r"video\s+(?:stop|band(?:\s+karo)?|roko|off)|"
-    r"(?:stop|pause|band\s+karo|roko)(?:\s+now|\s+please)?)\s*[.!?]*\s*$",
-    re.IGNORECASE,
-)
-
-
-WAKE_PREFIX_RE = re.compile(
-    r"^\s*(?:hey\s+|hi\s+|hello\s+|ok(?:ay)?\s+|yo\s+)*"
-    r"(?:jelly|jely|jellie|gelly|geli|shelly|kelly)\b[\s,.:;!?-]*",
-    re.IGNORECASE,
-)
-
-
-def extract_wake_command(message: str) -> Tuple[bool, str]:
-    """
-    Detect if utterance starts with the wake word ('Jelly' / 'Hey Jelly').
-    Returns (has_wake, remainder_query).
-    """
-    text = (message or "").strip()
-    if not text:
-        return False, ""
-    m = WAKE_PREFIX_RE.match(text)
-    if not m:
-        return False, text
-    rem = text[m.end() :].strip(" ,.:;!?-")
-    if re.fullmatch(r"(?:please|hello|hi|listen|wake\s+up)", rem, re.IGNORECASE):
-        rem = ""
-    return True, rem
-
-
-def detect_wake_intent(message: str) -> bool:
-    """Return True when the user calls only the wake word ('Jelly' / 'Hey Jelly')."""
-    has_wake, rem = extract_wake_command(message)
-    return has_wake and rem == ""
-
-
-def detect_video_stop_intent(message: str) -> bool:
-    """Return True when the user asks to stop/pause/close the currently playing video."""
-    text = (message or "").strip()
-    if not text:
-        return False
-    if VIDEO_STOP_RE.search(text):
-        return True
-    return bool(
-        re.search(
-            r"\b(?:stop|pause|cancel|close|end|quit)\s+(?:this\s+|the\s+)?(?:video|stream|playback)\b"
-            r"|\bvideo\s+(?:band\s+karo|roko)\b",
-            text,
-            re.IGNORECASE,
-        )
-    )
 
 
 def is_safe_media_url(url: str) -> bool:
@@ -194,11 +136,7 @@ def split_ready_tts_chunks(buf: str, min_sentence_chars: int = 18, clause_flush_
     return ready, rem
 
 
-NEXT_QUESTION_PROMPT = "Ask your next query."
-WAKE_PROMPT = "Yes, how can I help?"
-VIDEO_STOPPED_PROMPT = "Video stopped. Tell your next query."
-MUSIC_STOPPED_PROMPT = "Music stopped. Tell your next query."
-GENERIC_ERROR_PROMPT = "Sorry, something went wrong. Please try again."
+NEXT_QUESTION_PROMPT = "Please ask your next question."
 
 _STT_NOISE_PHRASES = {
     "you", "yeah", "yes", "no", "ok", "okay", "oh", "uh", "um", "hmm", "hm",
@@ -208,10 +146,9 @@ _STT_NOISE_PHRASES = {
 
 
 _CAMPUS_WHISPER_PROMPT = (
-    "Jelly, please stop video, Jelly stop video, Jelly please stop the video, stop the video, "
     "PIET, Panipat Institute of Engineering and Technology, Samalkha, Kurukshetra University, "
     "BTech, CSE, AIML, HOD, Chairman Hari Om Tayal, Rakesh Tayal, Shubham Tayal, "
-    "CSK, Chennai Super Kings, IPL."
+    "Jelly, CSK, Chennai Super Kings, IPL."
 )
 
 _CAMPUS_CTX_WORDS = (
@@ -251,11 +188,8 @@ def is_clear_transcript(text: str) -> bool:
     if not cleaned or cleaned in _STT_NOISE_PHRASES:
         return False
     words = [w for w in cleaned.split() if len(w) >= 2]
-    # Require at least 2 meaningful words unless it's a clear greeting/stop/command word
-    if len(words) < 2 and cleaned not in {
-        "hello", "hi", "hey", "jelly", "jely", "jellie", "gelly", "geli", "shelly", "kelly",
-        "help", "stop", "pause", "cancel", "close", "quit", "band", "roko",
-    }:
+    # Require at least 2 meaningful words unless it's a clear greeting/command
+    if len(words) < 2 and cleaned not in {"hello", "hi", "hey", "jelly", "help", "stop"}:
         return False
     return True
 
@@ -363,8 +297,6 @@ class VoiceVideoService:
         self._tts_cache: OrderedDict[str, bytes] = OrderedDict()
         self._prompt_cache: Dict[str, Tuple[bytes, str]] = {}
         self._video_cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
-        self._active_video_procs: set = set()
-        self._video_lock = threading.Lock()
         self._whisper_model = None
         self._piper_voice = None
         self._kokoro = None
@@ -611,36 +543,8 @@ class VoiceVideoService:
                 args += ["-user_agent", user_agent]
             if ".m3u8" not in media_url.lower():
                 args += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2"]
-        args += ["-probesize", "2M", "-analyzeduration", "3000000"]
+        args += ["-probesize", "500k", "-analyzeduration", "1000000"]
         return args
-
-    def _register_video_proc(self, proc: Optional[subprocess.Popen]) -> None:
-        if proc is None:
-            return
-        with self._video_lock:
-            self._active_video_procs.add(proc)
-
-    def _unregister_video_proc(self, proc: Optional[subprocess.Popen]) -> None:
-        if proc is None:
-            return
-        with self._video_lock:
-            self._active_video_procs.discard(proc)
-
-    def stop_active_video(self) -> int:
-        """Immediately stop any active Pi->ESP32 video/audio streaming subprocesses."""
-        with self._video_lock:
-            procs = list(self._active_video_procs)
-            self._active_video_procs.clear()
-        stopped = 0
-        for p in procs:
-            try:
-                if p.poll() is None:
-                    p.kill()
-                    p.wait(timeout=1.5)
-                    stopped += 1
-            except Exception:
-                pass
-        return stopped
 
     def stream_esp32_frames(
         self,
@@ -654,7 +558,6 @@ class VoiceVideoService:
         pre_video_url: Optional[str] = None,
         pre_audio_url: Optional[str] = None,
         http_headers: Optional[Dict[str, str]] = None,
-        start_seconds: int = 0,
     ) -> Iterator[bytes]:
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
@@ -664,7 +567,6 @@ class VoiceVideoService:
         w = max(64, min(320, int(width)))
         h = max(64, min(240, int(height)))
         r = max(2, min(24, int(fps)))
-        start_pos = max(0, int(start_seconds))
         # max_seconds <= 0 means stream the full video cleanly (safety ceiling 30 min = 1800s)
         dur = 1800 if int(max_seconds) <= 0 else max(3, min(3600, int(max_seconds)))
 
@@ -678,12 +580,10 @@ class VoiceVideoService:
                 "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "8", "pipe:1",
             ]
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            self._register_video_proc(proc)
             try:
                 assert proc.stdout is not None
                 yield from iter_mjpeg_to_esp32_frames(proc.stdout)
             finally:
-                self._unregister_video_proc(proc)
                 try:
                     proc.kill()
                     proc.wait(timeout=2)
@@ -703,10 +603,8 @@ class VoiceVideoService:
             return
 
         ua = (http_headers or {}).get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-        cmd = [ffmpeg, "-loglevel", "error", "-threads", "2", "-re"]
+        cmd = [ffmpeg, "-loglevel", "error", "-threads", "2", "-fflags", "+nobuffer", "-flags", "low_delay", "-re"]
         cmd += self._ffmpeg_input_args(media_url, user_agent=ua)
-        if start_pos > 0:
-            cmd += ["-ss", str(start_pos)]
         cmd += [
             "-i",
             media_url,
@@ -729,39 +627,21 @@ class VoiceVideoService:
             aud_src = audio_url or media_url
             player = shutil.which("pw-play") or shutil.which("paplay") or shutil.which("aplay")
             if player and is_safe_media_url(aud_src):
-                acmd = [ffmpeg, "-loglevel", "error", "-re"]
+                acmd = [ffmpeg, "-loglevel", "error", "-fflags", "+nobuffer", "-re"]
                 acmd += self._ffmpeg_input_args(aud_src, user_agent=ua)
-                if start_pos > 0:
-                    acmd += ["-ss", str(start_pos)]
                 acmd += ["-i", aud_src, "-t", str(dur), "-vn", "-f", "wav", "-ac", "1", "-ar", "22050", "pipe:1"]
                 audio_ff = subprocess.Popen(acmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
                 play_args = [player, "-"] if os.path.basename(player) != "aplay" else [player, "-q", "-"]
                 audio_play = subprocess.Popen(play_args, stdin=audio_ff.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 if audio_ff.stdout is not None:
                     audio_ff.stdout.close()
-                self._register_video_proc(audio_ff)
-                self._register_video_proc(audio_play)
 
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self._register_video_proc(proc)
-        yielded = 0
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         try:
             assert proc.stdout is not None
-            for pkt in iter_mjpeg_to_esp32_frames(proc.stdout):
-                if len(pkt) > 4:
-                    yielded += 1
-                yield pkt
+            yield from iter_mjpeg_to_esp32_frames(proc.stdout)
         finally:
-            stderr_tail = ""
-            if proc.stderr is not None:
-                try:
-                    stderr_tail = proc.stderr.read().decode("utf-8", "ignore").strip()[-300:]
-                except Exception:
-                    pass
-            if yielded == 0 and stderr_tail:
-                print(f"[VIDEO_FFMPEG_ERR] {stderr_tail}")
             for p in (proc, audio_play, audio_ff):
-                self._unregister_video_proc(p)
                 if p is not None:
                     try:
                         p.kill()
@@ -853,11 +733,11 @@ class VoiceVideoService:
 
         segments, _ = self._whisper_model.transcribe(
             audio_f32,
-            beam_size=1,
+            beam_size=2,
             language="en",
             initial_prompt=_CAMPUS_WHISPER_PROMPT,
             vad_filter=True,
-            vad_parameters={"min_speech_duration_ms": 180, "min_silence_duration_ms": 350, "threshold": 0.48},
+            vad_parameters={"min_speech_duration_ms": 200, "min_silence_duration_ms": 450, "threshold": 0.50},
             condition_on_previous_text=False,
         )
         kept = []

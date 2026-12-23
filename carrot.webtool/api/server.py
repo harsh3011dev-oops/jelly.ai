@@ -9,7 +9,6 @@ Endpoints:
 """
 
 import json
-import os
 import shutil
 import sqlite3
 import sys
@@ -25,18 +24,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from api.media_agent import MediaAgent
 from api.voice_video import (
-    GENERIC_ERROR_PROMPT,
     NEXT_QUESTION_PROMPT,
-    VIDEO_STOPPED_PROMPT,
-    WAKE_PROMPT,
     VoiceVideoService,
     clean_text_for_tts,
     compute_lipsync_timeline,
-    detect_video_stop_intent,
-    detect_wake_intent,
-    extract_wake_command,
     is_safe_media_url,
     split_ready_tts_chunks,
     wav_to_pcm16,
@@ -111,20 +103,7 @@ def create_app(
     app = FastAPI(title="Jelly - PIET Robot NOVA API", version="1.0.0")
     app.state.orchestrator = orchestrator
     app.state.voice_service = voice_service or VoiceVideoService()
-    app.state.media_agent = MediaAgent(app.state.voice_service)
-    app.state.wake_active_until = 0.0
     app.state.orch_lock = _threading.Lock()
-
-    def _prewarm_prompts() -> None:
-        vv_bg = app.state.voice_service
-        for p in (WAKE_PROMPT, NEXT_QUESTION_PROMPT, VIDEO_STOPPED_PROMPT):
-            try:
-                vv_bg.get_cached_prompt_audio(p, fps=12)
-            except Exception:
-                pass
-
-    if os.getenv("JELLY_PREWARM_TTS", "true").strip().lower() in ("1", "true", "yes"):
-        _threading.Thread(target=_prewarm_prompts, daemon=True).start()
 
     def get_orch() -> NovaOrchestrator:
         if app.state.orchestrator is None:
@@ -134,63 +113,49 @@ def create_app(
     def get_voice() -> VoiceVideoService:
         return app.state.voice_service
 
-    def get_media() -> MediaAgent:
-        return app.state.media_agent
-
-    def _strict_wake_default() -> bool:
-        return os.getenv("JELLY_STRICT_WAKE_WORD", "false").strip().lower() in ("1", "true", "yes", "on")
-
-    def _wake_window_sec() -> float:
-        try:
-            return max(5.0, min(60.0, float(os.getenv("JELLY_WAKE_WINDOW_SEC", "20"))))
-        except Exception:
-            return 20.0
-
     def _run_chat_turn(message: str, want_tts: bool = False) -> ChatResponse:
         orch = get_orch()
         vv = get_voice()
-        media = get_media()
         t0 = time.time()
 
-        has_wake, stripped_msg = extract_wake_command(message)
-        if has_wake and not stripped_msg:
-            app.state.wake_active_until = time.time() + _wake_window_sec()
+        is_vid, vid, target_url, err_msg = vv.resolve_video_query(message)
+        if is_vid:
             latency_ms = int((time.time() - t0) * 1000)
-            tts_id = vv.synthesize_and_cache(WAKE_PROMPT) if want_tts else None
+            if vid and target_url:
+                frames_url = f"/v1/video/frames?id={vid}"
+                audio_url = f"/v1/video/audio?id={vid}"
+                answer = f"Playing video on Jelly display from {target_url}."
+                tts_id = vv.synthesize_and_cache(answer) if want_tts else None
+                return ChatResponse(
+                    answer=answer,
+                    route="VIDEO_LINK",
+                    sources=[{"title": "Video Link", "url": target_url}],
+                    blocked=False,
+                    latency_ms=latency_ms,
+                    truth_state="VERIFIED",
+                    action={
+                        "type": "play_video",
+                        "url": target_url,
+                        "video_id": vid,
+                        "frames_url": frames_url,
+                        "audio_url": audio_url,
+                    },
+                    video_id=vid,
+                    video_frames_url=frames_url,
+                    video_audio_url=audio_url,
+                    tts_audio_url=f"/v1/tts/{tts_id}.wav" if tts_id else None,
+                    tts_pcm_url=f"/v1/tts/{tts_id}.pcm" if tts_id else None,
+                    tts_pi_play_url=f"/v1/tts/{tts_id}/play_pi" if tts_id else None,
+                )
+            answer = err_msg or "I could not open that video link."
+            tts_id = vv.synthesize_and_cache(answer) if want_tts else None
             return ChatResponse(
-                answer=WAKE_PROMPT,
-                route="WAKE_ACK",
+                answer=answer,
+                route="VIDEO_LINK",
                 sources=[],
                 blocked=False,
                 latency_ms=latency_ms,
-                truth_state="VERIFIED",
-                action={"type": "wake"},
-                tts_audio_url=f"/v1/tts/{tts_id}.wav" if tts_id else None,
-                tts_pcm_url=f"/v1/tts/{tts_id}.pcm" if tts_id else None,
-                tts_pi_play_url=f"/v1/tts/{tts_id}/play_pi" if tts_id else None,
-            )
-        if has_wake and stripped_msg:
-            message = stripped_msg
-
-        mres = media.handle_query(
-            message,
-            allow_music_playback=True,
-            llm_adapter=None,
-        )
-        if mres.handled:
-            latency_ms = int((time.time() - t0) * 1000)
-            tts_id = vv.synthesize_and_cache(mres.answer) if want_tts else None
-            return ChatResponse(
-                answer=mres.answer,
-                route=mres.route,
-                sources=[],
-                blocked=False,
-                latency_ms=latency_ms,
-                truth_state="VERIFIED",
-                action=mres.action,
-                video_id=(mres.action or {}).get("id"),
-                video_frames_url=mres.frames_url,
-                video_audio_url=mres.audio_url,
+                truth_state="ABSTAIN",
                 tts_audio_url=f"/v1/tts/{tts_id}.wav" if tts_id else None,
                 tts_pcm_url=f"/v1/tts/{tts_id}.pcm" if tts_id else None,
                 tts_pi_play_url=f"/v1/tts/{tts_id}/play_pi" if tts_id else None,
@@ -273,8 +238,6 @@ def create_app(
         request: Request,
         sample_rate: int = Query(default=16000, ge=8000, le=48000),
         fps: int = Query(default=12, ge=4, le=20),
-        during_video: bool = Query(default=False),
-        strict_wake: Optional[bool] = Query(default=None),
     ):
         """
         Real-time streaming voice endpoint (NDJSON):
@@ -299,111 +262,28 @@ def create_app(
             raise HTTPException(status_code=501, detail=str(exc)) from exc
 
         def ndjson_gen():
-            media = get_media()
             if not transcript:
                 yield json.dumps({"event": "transcript", "text": ""}) + "\n"
                 yield json.dumps({"event": "done", "route": "STT_EMPTY", "answer": ""}) + "\n"
                 return
 
-            # Server-side protection: whenever ANY video or music is actively playing on Pi,
-            # ignore song lyrics / video dialogue / bare 'stop' and ONLY stop on the explicit
-            # wake-guarded line (e.g. "Jelly please stop video").
-            if (during_video or media.is_playing()) and not media.detect_wake_stop(transcript):
-                yield json.dumps({"event": "transcript", "text": transcript}) + "\n"
-                yield json.dumps({"event": "done", "route": "VIDEO_CONTINUE", "answer": ""}) + "\n"
-                return
-
-            use_strict_wake = _strict_wake_default() if strict_wake is None else bool(strict_wake)
-            has_wake, stripped_cmd = extract_wake_command(transcript)
-            now = time.time()
-
-            # Stop commands (wake-guarded during active playback, direct when idle)
-            is_stop_cmd = media.detect_wake_stop(transcript) if (during_video or media.is_playing()) else media.detect_stop(stripped_cmd if has_wake else transcript)
-            if is_stop_cmd:
-                _, stop_reply = media.stop_all()
-                app.state.wake_active_until = now + _wake_window_sec()
-                yield json.dumps({"event": "transcript", "text": transcript}) + "\n"
-                stop_audio = vv.get_cached_prompt_audio(stop_reply, fps=fps)
-                if stop_audio is not None:
-                    s_wav, s_lips = stop_audio
-                    started = vv.start_wav_playback_process(s_wav)
-                    yield json.dumps({
-                        "event": "speak",
-                        "playing_on_pi": started is not None,
-                        "fps": fps,
-                        "lips": s_lips,
-                        "duration_ms": int(len(s_lips) * 1000 / max(1, fps)),
-                        "text": stop_reply,
-                        "is_prompt": True,
-                    }) + "\n"
-                    if started is not None:
-                        vv._cleanup_playback(started[0], started[1])
-                yield json.dumps({"event": "ready", "text": "TELL NEXT QUERY"}) + "\n"
-                yield json.dumps({"event": "done", "route": "VIDEO_STOP", "answer": stop_reply}) + "\n"
-                return
-
-            # Standalone wake word ("Jelly" / "Hey Jelly") -> wake up & ask how to help
-            if has_wake and not stripped_cmd:
-                app.state.wake_active_until = now + _wake_window_sec()
-                yield json.dumps({"event": "transcript", "text": transcript}) + "\n"
-                wake_audio = vv.get_cached_prompt_audio(WAKE_PROMPT, fps=fps)
-                if wake_audio is not None:
-                    w_wav, w_lips = wake_audio
-                    started = vv.start_wav_playback_process(w_wav)
-                    yield json.dumps({
-                        "event": "speak",
-                        "playing_on_pi": started is not None,
-                        "fps": fps,
-                        "lips": w_lips,
-                        "duration_ms": int(len(w_lips) * 1000 / max(1, fps)),
-                        "text": WAKE_PROMPT,
-                        "is_prompt": True,
-                    }) + "\n"
-                    if started is not None:
-                        vv._cleanup_playback(started[0], started[1])
-                yield json.dumps({"event": "ready", "text": "LISTENING..."}) + "\n"
-                yield json.dumps({"event": "done", "route": "WAKE_ACK", "answer": WAKE_PROMPT}) + "\n"
-                return
-
-            # Strict wake word gate: ignore speech unless user said "Jelly" or is in the follow-up window
-            in_wake_window = now < float(app.state.wake_active_until)
-            if use_strict_wake and not has_wake and not in_wake_window:
-                yield json.dumps({"event": "transcript", "text": transcript}) + "\n"
-                yield json.dumps({"event": "done", "route": "WAKE_IGNORED", "answer": ""}) + "\n"
-                return
-
-            # Consume wake window once a command is accepted
-            app.state.wake_active_until = 0.0
-            active_query = stripped_cmd if (has_wake and stripped_cmd) else transcript
             yield json.dumps({"event": "transcript", "text": transcript}) + "\n"
 
-            mres = media.handle_query(
-                active_query,
-                allow_music_playback=False,
-                llm_adapter=None,
-            )
-            if mres.handled:
-                if mres.route == "MUSIC_PLAY" and mres.title:
-                    mres.answer = f"Playing {mres.title}."
-                sq_m: queue.Queue = queue.Queue()
-                sq_m.put(mres.answer)
-                sq_m.put(None)
-                for ev in vv.stream_sentences_pi_audio(sq_m, fps=fps):
+            is_vid, vid, target_url, err_msg = vv.resolve_video_query(transcript)
+            if is_vid:
+                sq_vid: queue.Queue = queue.Queue()
+                ans_vid = (
+                    f"Playing video on Jelly display from {target_url}."
+                    if (vid and target_url)
+                    else (err_msg or "I could not open that video link.")
+                )
+                sq_vid.put(ans_vid)
+                sq_vid.put(None)
+                for ev in vv.stream_sentences_pi_audio(sq_vid, fps=fps):
                     yield json.dumps(ev) + "\n"
-                if mres.route == "MUSIC_PLAY" and mres.action:
-                    vid_id = mres.action.get("id")
-                    entry = vv.get_video(vid_id) if vid_id else None
-                    if entry and entry.get("url"):
-                        started = media._start_music_on_pi(
-                            entry["url"],
-                            pre_audio_url=entry.get("audio_url"),
-                            http_headers=entry.get("headers"),
-                        )
-                        if not started:
-                            print(f"[MUSIC_ERR] Failed to start Pi audio playback for {entry.get('url')}")
-                if mres.frames_url:
-                    yield json.dumps({"event": "video", "frames_url": mres.frames_url}) + "\n"
-                yield json.dumps({"event": "done", "route": mres.route, "answer": mres.answer}) + "\n"
+                if vid and target_url:
+                    yield json.dumps({"event": "video", "frames_url": f"/v1/video/frames?id={vid}&fps=12&audio=pi"}) + "\n"
+                yield json.dumps({"event": "done", "route": "VIDEO_LINK", "answer": ans_vid}) + "\n"
                 return
 
             sentence_q: queue.Queue = queue.Queue()
@@ -453,7 +333,7 @@ def create_app(
                     orch._status_cb = _on_status
                     try:
                         _on_status("THINKING...")
-                        verified = orch.process_query(active_query)
+                        verified = orch.process_query(transcript)
                         meta = getattr(orch, "last_meta", {}) or {}
                         state_box["route"] = str(meta.get("route") or "UNKNOWN")
                         final_ans = verified.final_text if verified else ""
@@ -466,7 +346,7 @@ def create_app(
                         if tail.strip():
                             sentence_q.put(tail.strip())
                     except Exception as exc:
-                        err_msg = GENERIC_ERROR_PROMPT
+                        err_msg = "Sorry, I had trouble answering that. Please try again."
                         state_box["route"] = "ERROR"
                         state_box["answer"] = err_msg
                         sentence_q.put(err_msg)
@@ -548,15 +428,6 @@ def create_app(
             "duration_ms": int(len(lips) * 1000 / fps),
         }
 
-    @app.get("/v1/media/status")
-    def media_status() -> Dict[str, Any]:
-        return get_media().current_status()
-
-    @app.post("/v1/video/stop")
-    def stop_video_playback() -> Dict[str, Any]:
-        stopped, reply = get_media().stop_all()
-        return {"status": "stopped", "processes_stopped": stopped, "message": reply}
-
     @app.get("/v1/video/frames")
     def stream_video_frames(
         id: Optional[str] = Query(default=None),
@@ -565,7 +436,6 @@ def create_app(
         h: int = Query(default=128, ge=64, le=240),
         fps: int = Query(default=12, ge=2, le=24),
         max_seconds: int = Query(default=0, ge=0, le=3600),
-        start: int = Query(default=0, ge=0, le=36000),
         audio: str = Query(default="none"),
         demo: bool = Query(default=False),
     ):
@@ -601,7 +471,6 @@ def create_app(
                 pre_video_url=pre_video_url,
                 pre_audio_url=pre_audio_url,
                 http_headers=http_headers,
-                start_seconds=start,
             ),
             media_type="application/octet-stream",
         )
