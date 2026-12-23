@@ -13,12 +13,14 @@ echo "[2/3] Installing faster-whisper, piper-tts, and yt-dlp into .venv (zero Py
 source "${ROOT_DIR}/.venv/bin/activate"
 pip install -r carrot.webtool/requirements-voice.txt
 
-echo "[3/3] Downloading Piper MIT English voice (en_US-lessac-medium)..."
-VOICE_DIR="${HOME}/.local/share/piper_voices"
-mkdir -p "${VOICE_DIR}"
-if [[ ! -f "${VOICE_DIR}/en_US-lessac-medium.onnx" ]]; then
-  curl -fsSL -o "${VOICE_DIR}/en_US-lessac-medium.onnx"     "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/lessac/medium/en_US-lessac-medium.onnx"
-  curl -fsSL -o "${VOICE_DIR}/en_US-lessac-medium.onnx.json"     "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json"
+echo "[3/3] Downloading Kokoro-82M int8 Indian-English voice (hf_beta + bf_isabella)..."
+KDIR="${HOME}/.local/share/kokoro_onnx"
+mkdir -p "${KDIR}"
+if [[ ! -f "${KDIR}/kokoro-v1.0.int8.onnx" ]]; then
+  curl -fL --retry 2 -o "${KDIR}/kokoro-v1.0.int8.onnx"     "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.int8.onnx"
+fi
+if [[ ! -f "${KDIR}/voices-v1.0.bin" ]]; then
+  curl -fL --retry 2 -o "${KDIR}/voices-v1.0.bin"     "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin"
 fi
 
 echo "Done! Restart Jelly Pi API with: bash start_jelly_pi.sh"

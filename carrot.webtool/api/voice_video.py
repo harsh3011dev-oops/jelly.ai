@@ -147,6 +147,8 @@ class VoiceVideoService:
         self._video_cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         self._whisper_model = None
         self._piper_voice = None
+        self._kokoro = None
+        self._kokoro_style = None
 
     def _put_lru(self, cache: OrderedDict, key: str, value: Any) -> None:
         cache[key] = value
@@ -339,6 +341,14 @@ class VoiceVideoService:
         return " ".join(seg.text.strip() for seg in segments if seg.text).strip()
 
     # ── TTS ────────────────────────────────────────────────────────────────
+    def _find_kokoro_files(self) -> Optional[Tuple[Path, Path]]:
+        kdir = Path(os.getenv("JELLY_KOKORO_DIR", str(Path.home() / ".local" / "share" / "kokoro_onnx")))
+        model = kdir / "kokoro-v1.0.int8.onnx"
+        voices = kdir / "voices-v1.0.bin"
+        if model.exists() and voices.exists():
+            return model, voices
+        return None
+
     def _find_piper_model(self) -> Optional[Path]:
         env_path = os.getenv("JELLY_PIPER_MODEL", "").strip()
         if env_path and Path(env_path).exists():
@@ -375,7 +385,28 @@ class VoiceVideoService:
         if self._tts_fn is not None:
             return ensure_wav_bytes(self._tts_fn(text))
 
-        # 1. Preferred: Piper offline neural TTS
+        # 1. Preferred: Kokoro-82M int8 ONNX (Indian-English female #4: 60% hf_beta + 40% bf_isabella)
+        kfiles = self._find_kokoro_files()
+        if kfiles is not None:
+            try:
+                import numpy as np
+                from kokoro_onnx import Kokoro
+
+                if self._kokoro is None:
+                    self._kokoro = Kokoro(str(kfiles[0]), str(kfiles[1]))
+                    v1 = os.getenv("JELLY_KOKORO_VOICE_A", "hf_beta")
+                    v2 = os.getenv("JELLY_KOKORO_VOICE_B", "bf_isabella")
+                    w1 = float(os.getenv("JELLY_KOKORO_WEIGHT_A", "0.60"))
+                    self._kokoro_style = w1 * self._kokoro.get_voice_style(v1) + (1.0 - w1) * self._kokoro.get_voice_style(v2)
+                speed = float(os.getenv("JELLY_KOKORO_SPEED", "0.93"))
+                lang = os.getenv("JELLY_KOKORO_LANG", "en-gb")
+                samples, sr = self._kokoro.create(text, voice=self._kokoro_style, speed=speed, lang=lang)
+                pcm = np.clip(samples * 32767.0, -32768, 32767).astype(np.int16)
+                return self._resample_wav_16k(pcm16_to_wav(pcm.tobytes(), sample_rate=int(sr), channels=1))
+            except Exception:
+                pass
+
+        # 2. Fallback: Piper offline neural TTS
         model_path = self._find_piper_model()
         if model_path is not None:
             try:
