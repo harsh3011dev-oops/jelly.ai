@@ -26,9 +26,11 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from api.voice_video import (
     NEXT_QUESTION_PROMPT,
+    VIDEO_STOPPED_PROMPT,
     VoiceVideoService,
     clean_text_for_tts,
     compute_lipsync_timeline,
+    detect_video_stop_intent,
     is_safe_media_url,
     split_ready_tts_chunks,
     wav_to_pcm16,
@@ -117,6 +119,23 @@ def create_app(
         orch = get_orch()
         vv = get_voice()
         t0 = time.time()
+
+        if detect_video_stop_intent(message):
+            vv.stop_active_video()
+            latency_ms = int((time.time() - t0) * 1000)
+            tts_id = vv.synthesize_and_cache(VIDEO_STOPPED_PROMPT) if want_tts else None
+            return ChatResponse(
+                answer=VIDEO_STOPPED_PROMPT,
+                route="VIDEO_STOP",
+                sources=[],
+                blocked=False,
+                latency_ms=latency_ms,
+                truth_state="VERIFIED",
+                action={"type": "stop_video"},
+                tts_audio_url=f"/v1/tts/{tts_id}.wav" if tts_id else None,
+                tts_pcm_url=f"/v1/tts/{tts_id}.pcm" if tts_id else None,
+                tts_pi_play_url=f"/v1/tts/{tts_id}/play_pi" if tts_id else None,
+            )
 
         is_vid, vid, target_url, err_msg = vv.resolve_video_query(message)
         if is_vid:
@@ -252,6 +271,7 @@ def create_app(
 
         vv = get_voice()
         orch = get_orch()
+        vv.stop_active_video()
         raw_body = await request.body()
         if not raw_body:
             raise HTTPException(status_code=400, detail="Empty audio payload")
@@ -268,6 +288,27 @@ def create_app(
                 return
 
             yield json.dumps({"event": "transcript", "text": transcript}) + "\n"
+
+            if detect_video_stop_intent(transcript):
+                vv.stop_active_video()
+                stop_audio = vv.get_cached_prompt_audio(VIDEO_STOPPED_PROMPT, fps=fps)
+                if stop_audio is not None:
+                    s_wav, s_lips = stop_audio
+                    started = vv.start_wav_playback_process(s_wav)
+                    yield json.dumps({
+                        "event": "speak",
+                        "playing_on_pi": started is not None,
+                        "fps": fps,
+                        "lips": s_lips,
+                        "duration_ms": int(len(s_lips) * 1000 / max(1, fps)),
+                        "text": VIDEO_STOPPED_PROMPT,
+                        "is_prompt": True,
+                    }) + "\n"
+                    if started is not None:
+                        vv._cleanup_playback(started[0], started[1])
+                yield json.dumps({"event": "ready", "text": "ASK NEXT QUESTION"}) + "\n"
+                yield json.dumps({"event": "done", "route": "VIDEO_STOP", "answer": VIDEO_STOPPED_PROMPT}) + "\n"
+                return
 
             is_vid, vid, target_url, err_msg = vv.resolve_video_query(transcript)
             if is_vid:
@@ -428,6 +469,11 @@ def create_app(
             "duration_ms": int(len(lips) * 1000 / fps),
         }
 
+    @app.post("/v1/video/stop")
+    def stop_video_playback() -> Dict[str, Any]:
+        stopped = get_voice().stop_active_video()
+        return {"status": "stopped", "processes_stopped": stopped}
+
     @app.get("/v1/video/frames")
     def stream_video_frames(
         id: Optional[str] = Query(default=None),
@@ -436,6 +482,7 @@ def create_app(
         h: int = Query(default=128, ge=64, le=240),
         fps: int = Query(default=12, ge=2, le=24),
         max_seconds: int = Query(default=0, ge=0, le=3600),
+        start: int = Query(default=0, ge=0, le=36000),
         audio: str = Query(default="none"),
         demo: bool = Query(default=False),
     ):
@@ -471,6 +518,7 @@ def create_app(
                 pre_video_url=pre_video_url,
                 pre_audio_url=pre_audio_url,
                 http_headers=http_headers,
+                start_seconds=start,
             ),
             media_type="application/octet-stream",
         )

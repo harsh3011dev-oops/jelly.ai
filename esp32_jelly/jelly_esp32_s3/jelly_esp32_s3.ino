@@ -99,8 +99,23 @@ enum AvatarState {
 AvatarState currentDrawnFrame = (AvatarState)-1;
 uint32_t    lastBlinkCycleMs  = 0;
 
+struct VideoMicMon {
+  bool     capturing    = false;
+  size_t   recorded     = 0;
+  uint32_t tStartMs     = 0;
+  uint32_t lastVoiceMs  = 0;
+  uint32_t activeChunks = 0;
+  uint32_t peakAmp      = 0;
+  uint8_t  streak       = 0;
+  bool     readyToSend  = false;
+};
+
 void drainMicBuffer(uint32_t ms = 260);
 void resetMicAndReady(const String &badge = "");
+String postVoiceBufferAndRespond(size_t recordedBytes);
+void pushPreRoll(const uint8_t *data, size_t n);
+size_t copyPreRollToRecBuf();
+void pollVideoMicStep(VideoMicMon &vm, uint32_t framesRendered);
 
 // ── Display Helpers ───────────────────────────────────────────────────────
 bool tftJpgCallback(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t *bitmap) {
@@ -307,8 +322,69 @@ void playPcmFromUrl(const String &ttsPcmPath) {
   showAvatar(AVATAR_IDLE, "JELLY READY", ST77XX_GREEN, true);
 }
 
-// ── Video Frame Stream Player (Landscape 160x128 ST7735) ──────────────────
-bool readExactBytes(WiFiClient *stream, uint8_t *dst, size_t targetLen, uint32_t timeoutMs = 12000) {
+// ── Video Frame Stream Player (Landscape 160x128 ST7735 + Voice Stop) ─────
+void pollVideoMicStep(VideoMicMon &vm, uint32_t framesRendered) {
+  if (!alwaysListen || !micReady || !recBuf || vm.readyToSend) return;
+  uint8_t chunk[256]; // 8 ms @ 16 kHz s16le mono
+  size_t got = i2sMic.readBytes((char *)chunk, sizeof(chunk));
+  if (got == 0) return;
+
+  uint32_t triggerThresh = max((uint32_t)950, (uint32_t)(vadThreshold + 150));
+  if (!vm.capturing) {
+    pushPreRoll(chunk, got);
+    if (framesRendered < 15) return; // Wait ~1.2s after video starts
+    uint32_t amp = chunkAbsMean(chunk, got);
+    if (amp >= triggerThresh) {
+      vm.streak++;
+    } else {
+      vm.streak = 0;
+    }
+    if (vm.streak >= 10) { // ~80ms clear speech
+      vm.capturing    = true;
+      vm.recorded     = copyPreRollToRecBuf();
+      vm.tStartMs     = millis();
+      vm.lastVoiceMs  = vm.tStartMs;
+      vm.activeChunks = 1;
+      vm.peakAmp      = amp;
+      if (tftReady) tft.drawFastHLine(0, 0, 160, ST77XX_CYAN);
+      Serial.printf("[VIDEO_VAD] Listening for voice command (amp=%u >= %u)...\n", (unsigned)amp, (unsigned)triggerThresh);
+    }
+    return;
+  }
+
+  size_t capLimit = min(MAX_REC_BYTES, (size_t)112000); // up to 3.5s command
+  size_t copyN = min(got, capLimit > vm.recorded ? (capLimit - vm.recorded) : 0);
+  if (copyN > 0) {
+    memcpy(recBuf + vm.recorded, chunk, copyN);
+    vm.recorded += copyN;
+  }
+  uint32_t amp = chunkAbsMean(chunk, got);
+  if (amp > vm.peakAmp) vm.peakAmp = amp;
+  if (amp >= (uint32_t)(triggerThresh * 80 / 100)) vm.activeChunks++;
+  uint32_t silThresh = max((uint32_t)450, (uint32_t)(triggerThresh * 60 / 100));
+  if (amp >= silThresh) vm.lastVoiceMs = millis();
+
+  uint32_t durMs = millis() - vm.tStartMs;
+  if ((millis() - vm.lastVoiceMs >= 550 && durMs >= 500) || vm.recorded >= capLimit) {
+    if (durMs >= 450 && vm.activeChunks >= 5 && vm.peakAmp >= triggerThresh) {
+      vm.readyToSend = true;
+      Serial.printf("[VIDEO_VAD] Captured voice command (%u bytes, %ums) -> checking with Pi...\n",
+                    (unsigned)vm.recorded, (unsigned)durMs);
+    } else {
+      vm.capturing = false;
+      vm.recorded  = 0;
+      vm.streak    = 0;
+    }
+  }
+}
+
+bool readExactBytes(
+    WiFiClient *stream,
+    uint8_t *dst,
+    size_t targetLen,
+    uint32_t timeoutMs = 12000,
+    VideoMicMon *vm = nullptr,
+    uint32_t framesRendered = 0) {
   size_t got = 0;
   uint32_t t0 = millis();
   while (got < targetLen) {
@@ -317,14 +393,19 @@ bool readExactBytes(WiFiClient *stream, uint8_t *dst, size_t targetLen, uint32_t
       int ch = Serial.read();
       if (ch == 's' || ch == 'S' || ch == 'q' || ch == 'Q') return false;
     }
-    size_t avail = stream->available();
+    if (vm && vm->readyToSend) return false;
+    int avail = stream->available();
     if (avail > 0) {
-      int n = stream->readBytes(dst + got, min(avail, targetLen - got));
+      int n = stream->readBytes(dst + got, min((size_t)avail, targetLen - got));
       if (n > 0) {
         got += n;
         t0 = millis();
         continue;
       }
+    }
+    if (vm && avail == 0) {
+      pollVideoMicStep(*vm, framesRendered);
+      if (vm->readyToSend) return false;
     }
     if (!stream->connected() && avail == 0) return false;
     if ((millis() - t0) > timeoutMs) return false;
@@ -333,9 +414,7 @@ bool readExactBytes(WiFiClient *stream, uint8_t *dst, size_t targetLen, uint32_t
   return true;
 }
 
-void playVideoFromUrl(const String &framesPath) {
-  if (!tftReady || !jpgBuf || framesPath.length() == 0 || baseUrl.length() == 0) return;
-  while (Serial.available()) Serial.read(); // Discard trailing CR/LF before playback
+String buildVideoUrlWithOffset(const String &framesPath, int startSec) {
   String fullUrl = makeFullUrl(framesPath);
   if (fullUrl.indexOf("fps=") < 0) {
     fullUrl += (fullUrl.indexOf('?') >= 0 ? "&fps=12" : "?fps=12");
@@ -343,55 +422,90 @@ void playVideoFromUrl(const String &framesPath) {
   if (piAudioMode && fullUrl.indexOf("audio=") < 0 && fullUrl.indexOf("demo=") < 0) {
     fullUrl += "&audio=pi";
   }
-  Serial.printf("[VIDEO] Streaming frames (hold BOOT or send 'q' to stop): %s\n", fullUrl.c_str());
-  showAvatar(AVATAR_THINK, "LOADING VIDEO...", ST77XX_MAGENTA, true);
+  if (startSec > 0 && fullUrl.indexOf("start=") < 0 && fullUrl.indexOf("demo=") < 0) {
+    fullUrl += "&start=" + String(startSec);
+  }
+  return fullUrl;
+}
 
-  WiFiClient plainClient;
-  WiFiClientSecure tlsClient;
-  HTTPClient http;
-  http.useHTTP10(true); // Critical: avoid chunked HTTP/1.1 headers corrupting binary frame lengths
-  http.setTimeout(30000);
-  http.setReuse(false);
-  if (!beginHttpUrl(http, plainClient, tlsClient, fullUrl)) return;
-  http.addHeader("Connection", "close");
+void playVideoFromUrl(const String &framesPath) {
+  if (!tftReady || !jpgBuf || framesPath.length() == 0 || baseUrl.length() == 0) return;
+  while (Serial.available()) Serial.read(); // Discard trailing CR/LF before playback
 
-  int code = http.GET();
-  if (code != 200) {
-    Serial.printf("[VIDEO] HTTP %d\n", code);
-    showAvatar(AVATAR_IDLE, "VIDEO ERR " + String(code), ST77XX_RED, true);
+  int resumeOffsetSec = 0;
+  for (int attempt = 0; attempt < 4; attempt++) {
+    String fullUrl = buildVideoUrlWithOffset(framesPath, resumeOffsetSec);
+    Serial.printf("[VIDEO] Streaming frames (say 'stop this video', hold BOOT, or send 'q' to stop): %s\n", fullUrl.c_str());
+    showAvatar(AVATAR_THINK, resumeOffsetSec > 0 ? "RESUMING VIDEO..." : "LOADING VIDEO...", ST77XX_MAGENTA, true);
+
+    WiFiClient plainClient;
+    WiFiClientSecure tlsClient;
+    HTTPClient http;
+    http.useHTTP10(true); // Critical: avoid chunked HTTP/1.1 headers corrupting binary frame lengths
+    http.setTimeout(30000);
+    http.setReuse(false);
+    if (!beginHttpUrl(http, plainClient, tlsClient, fullUrl)) return;
+    http.addHeader("Connection", "close");
+
+    int code = http.GET();
+    if (code != 200) {
+      Serial.printf("[VIDEO] HTTP %d\n", code);
+      showAvatar(AVATAR_IDLE, "VIDEO ERR " + String(code), ST77XX_RED, true);
+      http.end();
+      tlsClient.stop();
+      plainClient.stop();
+      return;
+    }
+
+    tft.setRotation(1); // Landscape 160x128 for widescreen video frames
+    tft.fillScreen(ST77XX_BLACK);
+    WiFiClient *stream = http.getStreamPtr();
+    uint32_t framesRendered = 0;
+    VideoMicMon vm;
+    if (micReady) {
+      drainMicBuffer(60);
+      i2sMic.setTimeout(15);
+    }
+
+    while (http.connected() || stream->available()) {
+      if (digitalRead(BTN_PTT) == LOW) break;
+      uint8_t hdr[4];
+      uint32_t hdrTimeout = (framesRendered == 0) ? 20000 : 12000;
+      if (!readExactBytes(stream, hdr, 4, hdrTimeout, &vm, framesRendered)) break;
+      uint32_t frameLen = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) | ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
+      if (frameLen == 0 || frameLen > MAX_JPG_FRAME_LEN) break;
+      if (!readExactBytes(stream, jpgBuf, frameLen, 12000, &vm, framesRendered)) break;
+      TJpgDec.drawJpg(0, 0, jpgBuf, frameLen);
+      framesRendered++;
+      for (int k = 0; k < 2 && !stream->available() && !vm.readyToSend; k++) {
+        pollVideoMicStep(vm, framesRendered);
+      }
+      if (vm.readyToSend) break;
+      if ((framesRendered % 60) == 0) {
+        ArduinoOTA.handle();
+      }
+    }
+
+    if (micReady) i2sMic.setTimeout(1000);
     http.end();
     tlsClient.stop();
     plainClient.stop();
-    return;
-  }
+    Serial.printf("[VIDEO] Rendered %u frames.\n", framesRendered);
 
-  tft.setRotation(1); // Landscape 160x128 for widescreen video frames
-  tft.fillScreen(ST77XX_BLACK);
-  WiFiClient *stream = http.getStreamPtr();
-  uint32_t framesRendered = 0;
-
-  while (http.connected() || stream->available()) {
-    if (digitalRead(BTN_PTT) == LOW) break;
-    uint8_t hdr[4];
-    uint32_t hdrTimeout = (framesRendered == 0) ? 20000 : 12000;
-    if (!readExactBytes(stream, hdr, 4, hdrTimeout)) break;
-    uint32_t frameLen = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) | ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
-    if (frameLen == 0 || frameLen > MAX_JPG_FRAME_LEN) break;
-    if (!readExactBytes(stream, jpgBuf, frameLen, 12000)) break;
-    TJpgDec.drawJpg(0, 0, jpgBuf, frameLen);
-    framesRendered++;
-    if ((framesRendered % 60) == 0) {
-      ArduinoOTA.handle();
+    if (vm.readyToSend && vm.recorded > 0) {
+      String doneRoute = postVoiceBufferAndRespond(vm.recorded);
+      if (doneRoute == "STT_EMPTY" && framesPath.indexOf("demo=") < 0) {
+        resumeOffsetSec += max(1, (int)(framesRendered / 12));
+        continue; // Random speaker sound/explosion -> seamlessly resume video
+      }
+      return; // User said 'stop this video' (VIDEO_STOP) or asked a new question!
     }
-  }
 
-  http.end();
-  tlsClient.stop();
-  plainClient.stop();
-  Serial.printf("[VIDEO] Rendered %u frames.\n", framesRendered);
-  if (framesRendered == 0) {
-    showAvatar(AVATAR_IDLE, "VIDEO NO FRAMES", ST77XX_RED, true);
-    delay(900);
+    if (framesRendered == 0) {
+      showAvatar(AVATAR_IDLE, "VIDEO NO FRAMES", ST77XX_RED, true);
+      delay(900);
+    }
+    return;
   }
 }
 
@@ -578,11 +692,11 @@ void resetMicAndReady(const String &badge) {
   showAvatar(AVATAR_IDLE, label, ST77XX_GREEN, true);
 }
 
-void postVoiceBufferAndRespond(size_t recordedBytes) {
+String postVoiceBufferAndRespond(size_t recordedBytes) {
   if (recordedBytes < (AUDIO_SAMPLE_RATE * 2 * 40 / 100)) { // < 0.40s
     showAvatar(AVATAR_IDLE, alwaysListen ? "READY (SPEAK)" : "JELLY READY", ST77XX_GREEN, true);
     drainMicBuffer(120);
-    return;
+    return "TOO_SHORT";
   }
 
   showAvatar(AVATAR_THINK, "THINKING...", ST77XX_YELLOW, true);
@@ -597,7 +711,7 @@ void postVoiceBufferAndRespond(size_t recordedBytes) {
     String url = baseUrl + "/v1/voice/stream?sample_rate=" + String(AUDIO_SAMPLE_RATE) + "&fps=12";
     if (!beginHttpUrl(http, plainClient, tlsClient, url)) {
       resetMicAndReady("CONN ERR - SPEAK");
-      return;
+      return "CONN_ERR";
     }
     http.addHeader("Content-Type", "application/octet-stream");
     http.addHeader("Connection", "close");
@@ -681,7 +795,7 @@ void postVoiceBufferAndRespond(size_t recordedBytes) {
       } else {
         resetMicAndReady("ASK NEXT QUESTION");
       }
-      return;
+      return doneRoute;
     }
     String errResp = http.getString();
     http.end();
@@ -693,7 +807,7 @@ void postVoiceBufferAndRespond(size_t recordedBytes) {
   String url = baseUrl + "/v1/voice?sample_rate=" + String(AUDIO_SAMPLE_RATE) + "&tts=1";
   if (!beginHttpUrl(http, plainClient, tlsClient, url)) {
     resetMicAndReady("CONN ERR - SPEAK");
-    return;
+    return "CONN_ERR";
   }
   http.addHeader("Content-Type", "application/octet-stream");
   http.addHeader("Connection", "close");
@@ -712,6 +826,7 @@ void postVoiceBufferAndRespond(size_t recordedBytes) {
     delay(800);
   }
   resetMicAndReady("ASK NEXT QUESTION");
+  return code == 200 ? "VOICE_OK" : "VOICE_ERR";
 }
 
 void pushPreRoll(const uint8_t *data, size_t n) {

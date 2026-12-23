@@ -17,6 +17,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 import uuid
 import wave
@@ -33,6 +34,33 @@ VIDEO_PLAY_RE = re.compile(
     r"|\bopen\s+(?:this\s+|the\s+)?(?:link|url)\b",
     re.IGNORECASE,
 )
+
+
+VIDEO_STOP_RE = re.compile(
+    r"^\s*(?:please\s+|hey\s+jelly\s+|jelly\s+|ok(?:ay)?\s+)*"
+    r"(?:(?:stop|pause|close|cancel|exit|end|quit|turn\s+off|shut\s+off)\s+"
+    r"(?:this\s+|the\s+|my\s+|that\s+)?(?:video|youtube|clip|movie|stream|playback|playing|it|now)|"
+    r"video\s+(?:stop|band(?:\s+karo)?|roko|off)|"
+    r"(?:stop|pause|band\s+karo|roko)(?:\s+now|\s+please)?)\s*[.!?]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def detect_video_stop_intent(message: str) -> bool:
+    """Return True when the user asks to stop/pause/close the currently playing video."""
+    text = (message or "").strip()
+    if not text:
+        return False
+    if VIDEO_STOP_RE.search(text):
+        return True
+    return bool(
+        re.search(
+            r"\b(?:stop|pause|cancel|close|end|quit)\s+(?:this\s+|the\s+)?(?:video|stream|playback)\b"
+            r"|\bvideo\s+(?:band\s+karo|roko)\b",
+            text,
+            re.IGNORECASE,
+        )
+    )
 
 
 def is_safe_media_url(url: str) -> bool:
@@ -137,6 +165,7 @@ def split_ready_tts_chunks(buf: str, min_sentence_chars: int = 18, clause_flush_
 
 
 NEXT_QUESTION_PROMPT = "Please ask your next question."
+VIDEO_STOPPED_PROMPT = "Video stopped. Please ask your next question."
 
 _STT_NOISE_PHRASES = {
     "you", "yeah", "yes", "no", "ok", "okay", "oh", "uh", "um", "hmm", "hm",
@@ -146,6 +175,7 @@ _STT_NOISE_PHRASES = {
 
 
 _CAMPUS_WHISPER_PROMPT = (
+    "stop this video, stop video, stop playing, "
     "PIET, Panipat Institute of Engineering and Technology, Samalkha, Kurukshetra University, "
     "BTech, CSE, AIML, HOD, Chairman Hari Om Tayal, Rakesh Tayal, Shubham Tayal, "
     "Jelly, CSK, Chennai Super Kings, IPL."
@@ -188,8 +218,10 @@ def is_clear_transcript(text: str) -> bool:
     if not cleaned or cleaned in _STT_NOISE_PHRASES:
         return False
     words = [w for w in cleaned.split() if len(w) >= 2]
-    # Require at least 2 meaningful words unless it's a clear greeting/command
-    if len(words) < 2 and cleaned not in {"hello", "hi", "hey", "jelly", "help", "stop"}:
+    # Require at least 2 meaningful words unless it's a clear greeting/stop/command word
+    if len(words) < 2 and cleaned not in {
+        "hello", "hi", "hey", "jelly", "help", "stop", "pause", "cancel", "close", "quit", "band", "roko",
+    }:
         return False
     return True
 
@@ -297,6 +329,8 @@ class VoiceVideoService:
         self._tts_cache: OrderedDict[str, bytes] = OrderedDict()
         self._prompt_cache: Dict[str, Tuple[bytes, str]] = {}
         self._video_cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
+        self._active_video_procs: set = set()
+        self._video_lock = threading.Lock()
         self._whisper_model = None
         self._piper_voice = None
         self._kokoro = None
@@ -546,6 +580,34 @@ class VoiceVideoService:
         args += ["-probesize", "500k", "-analyzeduration", "1000000"]
         return args
 
+    def _register_video_proc(self, proc: Optional[subprocess.Popen]) -> None:
+        if proc is None:
+            return
+        with self._video_lock:
+            self._active_video_procs.add(proc)
+
+    def _unregister_video_proc(self, proc: Optional[subprocess.Popen]) -> None:
+        if proc is None:
+            return
+        with self._video_lock:
+            self._active_video_procs.discard(proc)
+
+    def stop_active_video(self) -> int:
+        """Immediately stop any active Pi->ESP32 video/audio streaming subprocesses."""
+        with self._video_lock:
+            procs = list(self._active_video_procs)
+            self._active_video_procs.clear()
+        stopped = 0
+        for p in procs:
+            try:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait(timeout=1.5)
+                    stopped += 1
+            except Exception:
+                pass
+        return stopped
+
     def stream_esp32_frames(
         self,
         source_url: str,
@@ -558,6 +620,7 @@ class VoiceVideoService:
         pre_video_url: Optional[str] = None,
         pre_audio_url: Optional[str] = None,
         http_headers: Optional[Dict[str, str]] = None,
+        start_seconds: int = 0,
     ) -> Iterator[bytes]:
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
@@ -567,6 +630,7 @@ class VoiceVideoService:
         w = max(64, min(320, int(width)))
         h = max(64, min(240, int(height)))
         r = max(2, min(24, int(fps)))
+        start_pos = max(0, int(start_seconds))
         # max_seconds <= 0 means stream the full video cleanly (safety ceiling 30 min = 1800s)
         dur = 1800 if int(max_seconds) <= 0 else max(3, min(3600, int(max_seconds)))
 
@@ -580,10 +644,12 @@ class VoiceVideoService:
                 "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "8", "pipe:1",
             ]
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            self._register_video_proc(proc)
             try:
                 assert proc.stdout is not None
                 yield from iter_mjpeg_to_esp32_frames(proc.stdout)
             finally:
+                self._unregister_video_proc(proc)
                 try:
                     proc.kill()
                     proc.wait(timeout=2)
@@ -605,6 +671,8 @@ class VoiceVideoService:
         ua = (http_headers or {}).get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
         cmd = [ffmpeg, "-loglevel", "error", "-threads", "2", "-fflags", "+nobuffer", "-flags", "low_delay", "-re"]
         cmd += self._ffmpeg_input_args(media_url, user_agent=ua)
+        if start_pos > 0:
+            cmd += ["-ss", str(start_pos)]
         cmd += [
             "-i",
             media_url,
@@ -629,19 +697,25 @@ class VoiceVideoService:
             if player and is_safe_media_url(aud_src):
                 acmd = [ffmpeg, "-loglevel", "error", "-fflags", "+nobuffer", "-re"]
                 acmd += self._ffmpeg_input_args(aud_src, user_agent=ua)
+                if start_pos > 0:
+                    acmd += ["-ss", str(start_pos)]
                 acmd += ["-i", aud_src, "-t", str(dur), "-vn", "-f", "wav", "-ac", "1", "-ar", "22050", "pipe:1"]
                 audio_ff = subprocess.Popen(acmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
                 play_args = [player, "-"] if os.path.basename(player) != "aplay" else [player, "-q", "-"]
                 audio_play = subprocess.Popen(play_args, stdin=audio_ff.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 if audio_ff.stdout is not None:
                     audio_ff.stdout.close()
+                self._register_video_proc(audio_ff)
+                self._register_video_proc(audio_play)
 
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self._register_video_proc(proc)
         try:
             assert proc.stdout is not None
             yield from iter_mjpeg_to_esp32_frames(proc.stdout)
         finally:
             for p in (proc, audio_play, audio_ff):
+                self._unregister_video_proc(p)
                 if p is not None:
                     try:
                         p.kill()
