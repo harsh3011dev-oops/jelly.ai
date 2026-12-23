@@ -123,6 +123,8 @@ def split_ready_tts_chunks(buf: str, min_sentence_chars: int = 18, clause_flush_
     return ready, rem
 
 
+NEXT_QUESTION_PROMPT = "Please ask your next question."
+
 _STT_NOISE_PHRASES = {
     "you", "yeah", "yes", "no", "ok", "okay", "oh", "uh", "um", "hmm", "hm",
     "bye", "thank you", "thanks", "thanks for watching", "thank you for watching",
@@ -244,6 +246,7 @@ class VoiceVideoService:
         self._video_search_fn = video_search_fn
         self._max_cached = max_cached_items
         self._tts_cache: OrderedDict[str, bytes] = OrderedDict()
+        self._prompt_cache: Dict[str, Tuple[bytes, str]] = {}
         self._video_cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         self._whisper_model = None
         self._piper_voice = None
@@ -462,17 +465,17 @@ class VoiceVideoService:
         audio_f32 = self._wav_to_float32_16k(wav_bytes)
         if len(audio_f32) < 6400: # < 0.4s
             return ""
-        # Strict loudness gate: ignore quiet/distant background chatter
+        # Balanced loudness gate: ignore quiet room hiss/fan while reliably catching clear speech at normal distance
         rms = float(np.sqrt(np.mean(audio_f32 ** 2)))
         peak = float(np.max(np.abs(audio_f32)))
-        if rms < 0.018 or peak < 0.10:
+        if rms < 0.010 or peak < 0.055:
             return ""
 
         segments, _ = self._whisper_model.transcribe(
             audio_f32,
             beam_size=1,
             vad_filter=True,
-            vad_parameters={"min_speech_duration_ms": 250, "min_silence_duration_ms": 500, "threshold": 0.65},
+            vad_parameters={"min_speech_duration_ms": 200, "min_silence_duration_ms": 450, "threshold": 0.50},
             condition_on_previous_text=False,
         )
         kept = []
@@ -480,11 +483,11 @@ class VoiceVideoService:
             txt = (seg.text or "").strip()
             if not txt:
                 continue
-            if getattr(seg, "no_speech_prob", 0.0) > 0.50:
+            if getattr(seg, "no_speech_prob", 0.0) > 0.65:
                 continue
-            if getattr(seg, "avg_logprob", 0.0) < -0.80:
+            if getattr(seg, "avg_logprob", 0.0) < -1.15:
                 continue
-            if getattr(seg, "compression_ratio", 1.0) > 2.2:
+            if getattr(seg, "compression_ratio", 1.0) > 2.4:
                 continue
             kept.append(txt)
         final_text = " ".join(kept).strip()
@@ -530,6 +533,22 @@ class VoiceVideoService:
 
     def get_cached_tts_wav(self, tts_id: str) -> Optional[bytes]:
         return self._tts_cache.get(tts_id)
+
+    def get_cached_prompt_audio(self, text: str = NEXT_QUESTION_PROMPT, fps: int = 12) -> Optional[Tuple[bytes, str]]:
+        """Synthesize short reusable cues (e.g. 'Please ask your next question.') once and cache WAV + lips."""
+        key = f"{text}|{fps}"
+        cached = self._prompt_cache.get(key)
+        if cached is not None:
+            return cached
+        try:
+            wav_bytes = self.synthesize_wav(text)
+            if not wav_bytes:
+                return None
+            lips = compute_lipsync_timeline(wav_bytes, fps=fps)
+            self._prompt_cache[key] = (wav_bytes, lips)
+            return wav_bytes, lips
+        except Exception:
+            return None
 
     def start_wav_playback_process(self, wav_bytes: bytes) -> Optional[Tuple[subprocess.Popen, str]]:
         """Spawn non-blocking Pi speaker playback (Bluetooth / PipeWire / ALSA) and return (proc, tmp_path)."""

@@ -25,6 +25,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from api.voice_video import (
+    NEXT_QUESTION_PROMPT,
     VoiceVideoService,
     clean_text_for_tts,
     compute_lipsync_timeline,
@@ -97,9 +98,12 @@ def create_app(
     orchestrator: Optional[NovaOrchestrator] = None,
     voice_service: Optional[VoiceVideoService] = None,
 ) -> FastAPI:
+    import threading as _threading
+
     app = FastAPI(title="Jelly - PIET Robot NOVA API", version="1.0.0")
     app.state.orchestrator = orchestrator
     app.state.voice_service = voice_service or VoiceVideoService()
+    app.state.orch_lock = _threading.Lock()
 
     def get_orch() -> NovaOrchestrator:
         if app.state.orchestrator is None:
@@ -280,6 +284,7 @@ def create_app(
                 return
 
             sentence_q: queue.Queue = queue.Queue()
+            event_q: queue.Queue = queue.Queue()
             state_box: Dict[str, Any] = {
                 "buf": "",
                 "emitted_any": False,
@@ -287,12 +292,16 @@ def create_app(
                 "abstain_deferred": False,
                 "route": "UNKNOWN",
                 "answer": "",
+                "done": False,
             }
             _refusal_prefix_re = _re.compile(
                 r"^(?:i\s+(?:cannot|can't|am\s+sorry|don't\s+have|do\s+not\s+have|don't\s+see)|"
                 r"as\s+an\s+ai|i\s+lack|i\s+was\s+not\s+trained)",
                 _re.IGNORECASE,
             )
+
+            def _on_status(msg: str) -> None:
+                event_q.put({"event": "status", "text": str(msg)[:22]})
 
             def _on_token(tok: str) -> None:
                 if state_box["abstain_deferred"]:
@@ -312,34 +321,79 @@ def create_app(
                     sentence_q.put(ch)
 
             def _run_orch() -> None:
-                prev_cb = getattr(orch, "_stream_token_cb", None)
-                orch._stream_token_cb = _on_token
-                try:
-                    verified = orch.process_query(transcript)
-                    meta = getattr(orch, "last_meta", {}) or {}
-                    state_box["route"] = str(meta.get("route") or "UNKNOWN")
-                    final_ans = verified.final_text if verified else ""
-                    state_box["answer"] = final_ans
+                with app.state.orch_lock:
+                    prev_cb = getattr(orch, "_stream_token_cb", None)
+                    prev_status_cb = getattr(orch, "_status_cb", None)
+                    orch._stream_token_cb = _on_token
+                    orch._status_cb = _on_status
+                    try:
+                        _on_status("THINKING...")
+                        verified = orch.process_query(transcript)
+                        meta = getattr(orch, "last_meta", {}) or {}
+                        state_box["route"] = str(meta.get("route") or "UNKNOWN")
+                        final_ans = verified.final_text if verified else ""
+                        state_box["answer"] = final_ans
 
-                    if not state_box["emitted_any"]:
-                        # Fast path (Identity/College/Web/deferred retry): speak full cleaned answer sentence by sentence
-                        cleaned = clean_text_for_tts(final_ans)
-                        parts, tail = split_ready_tts_chunks(cleaned, min_sentence_chars=6, clause_flush_chars=80)
-                        for p in parts:
-                            sentence_q.put(p)
-                        if tail.strip():
-                            sentence_q.put(tail.strip())
-                    else:
-                        # Emit trailing clause left in streaming buffer
-                        rem_clean = clean_text_for_tts(state_box["buf"])
-                        if rem_clean:
-                            sentence_q.put(rem_clean)
+                        if not state_box["emitted_any"]:
+                            cleaned = clean_text_for_tts(final_ans)
+                            parts, tail = split_ready_tts_chunks(cleaned, min_sentence_chars=6, clause_flush_chars=80)
+                            for p in parts:
+                                sentence_q.put(p)
+                            if tail.strip():
+                                sentence_q.put(tail.strip())
+                        else:
+                            rem_clean = clean_text_for_tts(state_box["buf"])
+                            if rem_clean:
+                                sentence_q.put(rem_clean)
+                    except Exception as exc:
+                        err_msg = "Sorry, I had trouble answering that. Please try again."
+                        state_box["route"] = "ERROR"
+                        state_box["answer"] = err_msg
+                        sentence_q.put(err_msg)
+                        _on_status("RETRYING...")
+                        print(f"[VOICE_STREAM] Error: {exc}")
+                    finally:
+                        orch._stream_token_cb = prev_cb
+                        orch._status_cb = prev_status_cb
+                        sentence_q.put(None)
+
+            def _audio_pump() -> None:
+                try:
+                    for ev in vv.stream_sentences_pi_audio(sentence_q, fps=fps):
+                        event_q.put(ev)
+                    # Always cue the user verbally once answer audio has completely finished playing
+                    prompt_audio = vv.get_cached_prompt_audio(NEXT_QUESTION_PROMPT, fps=fps)
+                    if prompt_audio is not None:
+                        p_wav, p_lips = prompt_audio
+                        started = vv.start_wav_playback_process(p_wav)
+                        event_q.put({
+                            "event": "speak",
+                            "playing_on_pi": started is not None,
+                            "fps": fps,
+                            "lips": p_lips,
+                            "duration_ms": int(len(p_lips) * 1000 / max(1, fps)),
+                            "text": NEXT_QUESTION_PROMPT,
+                            "is_prompt": True,
+                        })
+                        if started is not None:
+                            vv._cleanup_playback(started[0], started[1])
+                    event_q.put({"event": "ready", "text": "ASK NEXT QUESTION"})
                 finally:
-                    orch._stream_token_cb = prev_cb
-                    sentence_q.put(None)
+                    state_box["done"] = True
+                    event_q.put(None)
 
             threading.Thread(target=_run_orch, daemon=True).start()
-            for ev in vv.stream_sentences_pi_audio(sentence_q, fps=fps):
+            threading.Thread(target=_audio_pump, daemon=True).start()
+
+            while True:
+                try:
+                    ev = event_q.get(timeout=3.0)
+                except queue.Empty:
+                    # Keepalive heartbeat prevents ESP32 idle timeout during web search / Pi synthesis
+                    yield json.dumps({"event": "status", "text": "WORKING..."}) + "\n"
+                    continue
+                if ev is None:
+                    break
                 yield json.dumps(ev) + "\n"
             yield json.dumps({"event": "done", "route": state_box["route"], "answer": state_box["answer"]}) + "\n"
 

@@ -508,14 +508,23 @@ void calibrateMicFloor() {
       delay(4);
     }
   }
-  uint32_t ambient = count ? (uint32_t)(sum / count) : 120;
-  // Strict loud-and-clear gate: ignore background chatter/fan noise
-  vadThreshold = max((uint32_t)1200, min((uint32_t)4500, (uint32_t)(ambient * 4.5f + 500)));
-  Serial.printf("[VAD] Calibrated AC ambient=%u -> strict_threshold=%u\n", (unsigned)ambient, (unsigned)vadThreshold);
+  uint32_t ambient = count ? (uint32_t)(sum / count) : 100;
+  // Balanced loud-and-clear gate: reject room hiss/fan noise while catching normal clear speech reliably
+  vadThreshold = max((uint32_t)650, min((uint32_t)3200, (uint32_t)(ambient * 4.0f + 380)));
+  Serial.printf("[VAD] Calibrated AC ambient=%u -> threshold=%u\n", (unsigned)ambient, (unsigned)vadThreshold);
+}
+
+void resetMicAndReady(const String &badge = "") {
+  delay(220); // let speaker tail settle so Jelly never hears herself
+  drainMicBuffer(300);
+  lastBlinkCycleMs = millis();
+  currentDrawnFrame = (AvatarState)-1;
+  String label = badge.length() > 0 ? badge : (alwaysListen ? "ASK NEXT QUESTION" : "JELLY READY");
+  showAvatar(AVATAR_IDLE, label, ST77XX_GREEN, true);
 }
 
 void postVoiceBufferAndRespond(size_t recordedBytes) {
-  if (recordedBytes < (AUDIO_SAMPLE_RATE * 2 * 45 / 100)) { // < 0.45s
+  if (recordedBytes < (AUDIO_SAMPLE_RATE * 2 * 40 / 100)) { // < 0.40s
     showAvatar(AVATAR_IDLE, alwaysListen ? "READY (SPEAK)" : "JELLY READY", ST77XX_GREEN, true);
     drainMicBuffer(120);
     return;
@@ -526,83 +535,128 @@ void postVoiceBufferAndRespond(size_t recordedBytes) {
   WiFiClientSecure tlsClient;
   HTTPClient http;
   http.setTimeout(60000);
+  http.setReuse(false);
 
   if (piAudioMode) {
     http.useHTTP10(true);
     String url = baseUrl + "/v1/voice/stream?sample_rate=" + String(AUDIO_SAMPLE_RATE) + "&fps=12";
-    if (!beginHttpUrl(http, plainClient, tlsClient, url)) return;
+    if (!beginHttpUrl(http, plainClient, tlsClient, url)) {
+      resetMicAndReady("CONN ERR - SPEAK");
+      return;
+    }
     http.addHeader("Content-Type", "application/octet-stream");
+    http.addHeader("Connection", "close");
     int code = http.POST(recBuf, recordedBytes);
     if (code == 200) {
       WiFiClient *stream = http.getStreamPtr();
       String videoFramesUrl = "";
+      String lineBuf = "";
+      String doneRoute = "";
+      bool sawDone = false;
       uint32_t lastActivity = millis();
-      while (http.connected() || stream->available()) {
-        if (!stream->available()) {
-          if (millis() - lastActivity > 35000) break;
+      while ((http.connected() || stream->available()) && !sawDone) {
+        if (digitalRead(BTN_PTT) == LOW) break;
+        int avail = stream->available();
+        if (avail <= 0) {
+          if (millis() - lastActivity > 45000) {
+            Serial.println("[VOICE_STREAM] Idle timeout reached.");
+            break;
+          }
           delay(5);
           continue;
         }
-        String line = stream->readStringUntil('\n');
         lastActivity = millis();
-        line.trim();
-        if (!line.startsWith("{")) continue;
-
-        JsonDocument doc;
-        if (deserializeJson(doc, line)) continue;
-        String ev = doc["event"] | "";
-        if (ev == "transcript") {
-          String txt = doc["text"] | "";
-          if (txt.length() > 0) Serial.printf("[YOU]: %s\n", txt.c_str());
-        } else if (ev == "speak") {
-          int fps     = doc["fps"] | 12;
-          String lips = doc["lips"] | "";
-          String txt  = doc["text"] | "";
-          if (txt.length() > 0) Serial.printf("[JELLY SAY]: %s\n", txt.c_str());
-          playLipString(lips, fps);
-        } else if (ev == "video") {
-          videoFramesUrl = doc["frames_url"] | "";
-        } else if (ev == "done") {
-          String r = doc["route"] | "";
-          if (r != "STT_EMPTY") {
-            Serial.printf("[JELLY DONE (%s)]\n", r.c_str());
+        while (stream->available() > 0) {
+          char ch = (char)stream->read();
+          if (ch == '\r') continue;
+          if (ch != '\n') {
+            if (lineBuf.length() < 4096) lineBuf += ch;
+            continue;
           }
-          break;
+          String line = lineBuf;
+          lineBuf = "";
+          line.trim();
+          if (!line.startsWith("{")) continue;
+
+          JsonDocument doc;
+          if (deserializeJson(doc, line)) continue;
+          String ev = doc["event"] | "";
+          if (ev == "transcript") {
+            String txt = doc["text"] | "";
+            if (txt.length() > 0) {
+              Serial.printf("[YOU]: %s\n", txt.c_str());
+              showAvatar(AVATAR_THINK, "GOT IT...", ST77XX_CYAN, true);
+            }
+          } else if (ev == "status") {
+            String st = doc["text"] | "WORKING...";
+            showAvatar(AVATAR_THINK, st, ST77XX_YELLOW, true);
+          } else if (ev == "speak") {
+            int fps     = doc["fps"] | 12;
+            String lips = doc["lips"] | "";
+            String txt  = doc["text"] | "";
+            if (txt.length() > 0) Serial.printf("[JELLY SAY]: %s\n", txt.c_str());
+            playLipString(lips, fps);
+            lastActivity = millis(); // lip-sync playback can exceed several seconds
+          } else if (ev == "ready") {
+            String rt = doc["text"] | "ASK NEXT QUESTION";
+            Serial.println("[JELLY]: Please ask your next question.");
+            showAvatar(AVATAR_IDLE, rt, ST77XX_GREEN, true);
+          } else if (ev == "video") {
+            videoFramesUrl = doc["frames_url"] | "";
+          } else if (ev == "done") {
+            doneRoute = doc["route"] | "";
+            if (doneRoute != "STT_EMPTY") {
+              Serial.printf("[JELLY DONE (%s)]\n", doneRoute.c_str());
+            }
+            sawDone = true;
+            break;
+          }
         }
       }
       http.end();
+      tlsClient.stop();
+      plainClient.stop();
       if (videoFramesUrl.length() > 0) {
         playVideoFromUrl(videoFramesUrl);
+        resetMicAndReady("ASK NEXT QUESTION");
+      } else if (doneRoute == "STT_EMPTY") {
+        showAvatar(AVATAR_IDLE, "SPEAK CLEARLY", ST77XX_YELLOW, true);
+        delay(650);
+        resetMicAndReady("READY (SPEAK)");
       } else {
-        showAvatar(AVATAR_IDLE, alwaysListen ? "READY (SPEAK)" : "JELLY READY", ST77XX_GREEN, true);
+        resetMicAndReady("ASK NEXT QUESTION");
       }
-      delay(200);
-      drainMicBuffer(280);
-      lastBlinkCycleMs = millis();
       return;
     }
     String errResp = http.getString();
     http.end();
+    tlsClient.stop();
+    plainClient.stop();
     Serial.printf("[VOICE_STREAM] HTTP %d -> fallback /v1/voice: %s\n", code, errResp.c_str());
   }
 
   String url = baseUrl + "/v1/voice?sample_rate=" + String(AUDIO_SAMPLE_RATE) + "&tts=1";
-  if (!beginHttpUrl(http, plainClient, tlsClient, url)) return;
+  if (!beginHttpUrl(http, plainClient, tlsClient, url)) {
+    resetMicAndReady("CONN ERR - SPEAK");
+    return;
+  }
   http.addHeader("Content-Type", "application/octet-stream");
+  http.addHeader("Connection", "close");
 
   int code = http.POST(recBuf, recordedBytes);
   String resp = http.getString();
   http.end();
+  tlsClient.stop();
+  plainClient.stop();
 
   if (code == 200) {
     handleJellyResponse(resp, true);
   } else {
     Serial.printf("[VOICE] HTTP %d: %s\n", code, resp.c_str());
     showAvatar(AVATAR_IDLE, "VOICE ERR " + String(code), ST77XX_RED, true);
+    delay(800);
   }
-  delay(250); // let speaker tail settle
-  drainMicBuffer(300);
-  lastBlinkCycleMs = millis();
+  resetMicAndReady("ASK NEXT QUESTION");
 }
 
 void pushPreRoll(const uint8_t *data, size_t n) {
@@ -641,15 +695,15 @@ void pollHandsFreeVad() {
   } else {
     vadSpeechStreak = 0;
   }
-  if (vadSpeechStreak < 8) return; // Need ~128ms continuous loud voice near mic
+  if (vadSpeechStreak < 6) return; // Need ~96ms continuous clear voice near mic
 
-  Serial.printf("[VAD] Loud voice detected (amp=%u >= %u) -> Listening...\n", (unsigned)amp, (unsigned)vadThreshold);
+  Serial.printf("[VAD] Clear voice detected (amp=%u >= %u) -> Listening...\n", (unsigned)amp, (unsigned)vadThreshold);
   showAvatar(AVATAR_LISTEN, "LISTENING...", ST77XX_CYAN, true);
 
   size_t recorded = copyPreRollToRecBuf();
   uint32_t lastVoiceMs = millis();
   uint32_t tStart = lastVoiceMs;
-  uint32_t silenceThresh = max((uint32_t)550, (uint32_t)(vadThreshold * 7 / 10));
+  uint32_t silenceThresh = max((uint32_t)400, (uint32_t)(vadThreshold * 6 / 10));
   uint32_t activeFrames = 0;
   uint32_t peakAmp = amp;
 
@@ -661,13 +715,13 @@ void pollHandsFreeVad() {
       uint32_t a = chunkAbsMean(recBuf + recorded, n);
       recorded += n;
       if (a > peakAmp) peakAmp = a;
-      if (a >= (uint32_t)(vadThreshold * 85 / 100)) {
+      if (a >= (uint32_t)(vadThreshold * 80 / 100)) {
         activeFrames++;
       }
       if (a >= silenceThresh) {
         lastVoiceMs = millis();
       }
-      if ((millis() - lastVoiceMs) >= 850 && (millis() - tStart) >= 650) {
+      if ((millis() - lastVoiceMs) >= 850 && (millis() - tStart) >= 550) {
         break; // ~0.85s silence ends utterance cleanly
       }
     } else {
@@ -675,11 +729,11 @@ void pollHandsFreeVad() {
     }
   }
   uint32_t durMs = millis() - tStart;
-  if (durMs < 650 || activeFrames < 6 || peakAmp < (uint32_t)(vadThreshold * 115 / 100)) {
-    Serial.printf("[VAD] Ignored background noise (dur=%ums active=%u peak=%u thresh=%u)\n",
+  if (durMs < 500 || activeFrames < 4 || peakAmp < (uint32_t)(vadThreshold * 105 / 100)) {
+    Serial.printf("[VAD] Ignored short noise (dur=%ums active=%u peak=%u thresh=%u)\n",
                   (unsigned)durMs, (unsigned)activeFrames, (unsigned)peakAmp, (unsigned)vadThreshold);
     showAvatar(AVATAR_IDLE, alwaysListen ? "READY (SPEAK)" : "JELLY READY", ST77XX_GREEN, true);
-    drainMicBuffer(160);
+    drainMicBuffer(120);
     return;
   }
   Serial.printf("[VAD] Clear voice captured %u bytes (%u ms, active=%u, peak=%u)\n",

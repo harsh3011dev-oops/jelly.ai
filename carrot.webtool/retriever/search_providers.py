@@ -100,6 +100,8 @@ class DuckDuckGoSearchProvider(SearchProvider):
                 break
 
     def search(self, query: str, limit: int = 5) -> List[SearchResult]:
+        from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+
         try:
             try:
                 from ddgs import DDGS
@@ -114,17 +116,38 @@ class DuckDuckGoSearchProvider(SearchProvider):
                     re.IGNORECASE,
                 )
             )
-            with DDGS() as ddgs:
-                order = ("news", "text") if is_news_query else ("text", "news")
-                for mode in order:
-                    if len(results) >= limit:
+            order = ("news", "text") if is_news_query else ("text", "news")
+
+            def _run_ddg_mode(mode_name: str) -> List[dict]:
+                with DDGS() as ddgs:
+                    return list(
+                        ddgs.news(query, max_results=limit)
+                        if mode_name == "news"
+                        else ddgs.text(query, max_results=limit)
+                    )
+
+            for idx, mode in enumerate(order):
+                if results:
+                    break
+                # Skip secondary DDG call on non-news queries if primary already timed out/failed
+                if idx > 0 and not is_news_query:
+                    break
+                executor = ThreadPoolExecutor(max_workers=1)
+                try:
+                    fut = executor.submit(_run_ddg_mode, mode)
+                    raw_items = fut.result(timeout=4.5)
+                except FuturesTimeoutError:
+                    logger.warning(f"DDG {mode} query timed out after 4.5s for '{query}'")
+                    raw_items = []
+                    if idx == 0 and not is_news_query:
+                        executor.shutdown(wait=False, cancel_futures=True)
                         break
-                    try:
-                        raw_items = list(ddgs.news(query, max_results=limit) if mode == "news" else ddgs.text(query, max_results=limit))
-                    except Exception as e:
-                        logger.warning(f"DDG {mode} query error: {e}")
-                        raw_items = []
-                    self._collect_items(raw_items, results, limit, self.provider_name)
+                except Exception as e:
+                    logger.warning(f"DDG {mode} query error: {e}")
+                    raw_items = []
+                finally:
+                    executor.shutdown(wait=False, cancel_futures=True)
+                self._collect_items(raw_items, results, limit, self.provider_name)
 
             return results
 
@@ -446,21 +469,29 @@ class MultiProviderSearchManager:
 
         return []
 
-    def multi_search(self, queries: List[str], max_total_results: int = 5) -> List[SearchResult]:
+    def multi_search(self, queries: List[str], max_total_results: int = 5, total_timeout_s: float = 8.0) -> List[SearchResult]:
         """
         Searches across multiple queries with URL deduplication, domain authority ranking,
-        and contiguous indexing.
+        contiguous indexing, and a strict wall-clock budget so slow providers never stall chat.
         """
+        import time as _time
+
         seen_urls: Set[str] = set()
         candidates: List[SearchResult] = []
+        t0 = _time.monotonic()
 
         per_query_limit = max(2, (max_total_results // max(len(queries), 1)) + 1)
         for q in queries:
+            if candidates and (_time.monotonic() - t0) >= total_timeout_s:
+                logger.info(f"multi_search time budget ({total_timeout_s:.1f}s) reached with {len(candidates)} candidate(s).")
+                break
             results = self.search(q, limit=per_query_limit)
             for r in results:
                 if r.url not in seen_urls:
                     seen_urls.add(r.url)
                     candidates.append(r)
+            if len(candidates) >= max_total_results and (_time.monotonic() - t0) >= 2.0:
+                break
 
         # Domain authority weighting
         authoritative_keys = [
@@ -490,7 +521,7 @@ def fetch_wikipedia_summary(query: str, timeout: float = 3.0):
     from retriever.models import ExtractedDocument
 
     clean_q = re.sub(
-        r"^(?:can\s+you\s+tell\s+me\s+|please\s+)?(?:who\s+(?:is|was|are)|tell\s+me\s+about|biography\s+of)\s+",
+        r"^(?:can\s+you\s+tell\s+me\s+|please\s+)?(?:who\s+(?:is|was|are)|what\s+(?:is|was|are)|tell\s+me\s+about|biography\s+of|explain|define|history\s+of)\s+",
         "",
         (query or "").strip(),
         flags=re.IGNORECASE,

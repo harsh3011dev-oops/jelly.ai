@@ -167,7 +167,7 @@ class NovaOrchestrator:
             router_llm = self.synthesizer
         self.router = IntelligentQueryRouter(llm_adapter=router_llm)
         self.search_engine = WebSearchEngine(max_results=settings.MAX_SEARCH_RESULTS)
-        self.extractor = WebContentExtractor(max_chars_per_page=30000)
+        self.extractor = WebContentExtractor(max_chars_per_page=10000 if active_backend == "llama_cpp" else 30000)
         self.news_db = LocalNewsRetriever()
         self.india_db = IndiaKBRetriever()
         self.college_db = CollegeRetriever()
@@ -188,6 +188,7 @@ class NovaOrchestrator:
         self._last_guard_fired: bool = False
         self._suppress_stream_print: bool = False
         self._stream_token_cb = None
+        self._status_cb = None
         self._allow_live_token_cb: bool = False
         self._original_detail_hint: bool = False
         self.fixed_replies_i18n = load_fixed_replies_i18n()
@@ -209,6 +210,13 @@ class NovaOrchestrator:
             self.translator = None
         self.last_meta: Dict = {"route": None, "blocked": False, "sources": [], "latency_ms": 0}
         print(f"{GREEN}✓ NOVA Ready: Router ({settings.ROUTER_MODEL}) | Synthesizer ({settings.SYNTHESIS_MODEL}) | College DB ({self.college_db.is_available()}){RESET}\n")
+
+    def _emit_status(self, message: str) -> None:
+        if self._status_cb is not None:
+            try:
+                self._status_cb(message)
+            except Exception:
+                pass
 
     def _call_stream(
         self,
@@ -1069,6 +1077,8 @@ class NovaOrchestrator:
                 all_chunks.append(c)
 
         max_ev_chars = int(getattr(settings, "MAX_EVIDENCE_TOKENS", 1000) * 3.8)
+        if getattr(settings, "LLM_BACKEND", "") == "llama_cpp":
+            max_ev_chars = min(max_ev_chars, 2400)
         if not all_chunks:
             blocks = []
             used = 0
@@ -1111,8 +1121,9 @@ class NovaOrchestrator:
             blocks.append(blk)
             used_chars += len(blk) + 1
 
-        # Scan remaining chunk windows capped at MAX_MAP_SCAN_WINDOWS (3) and MAX_MAP_WINDOW_CHARS (3200)
-        max_windows = int(getattr(settings, "MAX_MAP_SCAN_WINDOWS", 3))
+        # Scan remaining chunk windows capped at MAX_MAP_SCAN_WINDOWS (3) and MAX_MAP_WINDOW_CHARS (3200).
+        # On CPU edge backend (llama_cpp / Raspberry Pi 5), skip extra map-scan LLM calls so web answers finish fast (~8-15s vs 5-10 min).
+        max_windows = 0 if getattr(settings, "LLM_BACKEND", "") == "llama_cpp" else int(getattr(settings, "MAX_MAP_SCAN_WINDOWS", 3))
         win_char_cap = int(getattr(settings, "MAX_MAP_WINDOW_CHARS", 3200))
         if remaining and max_windows > 0:
             print(f"{CYAN}[FULL-DATA ANALYSIS]{RESET} Scanning up to {max_windows} windows from {len(all_chunks)} chunks ({total_chars:,} chars)...")
@@ -1255,21 +1266,25 @@ class NovaOrchestrator:
         ]
 
     def _perform_live_web_search(self, user_query: str, search_queries: List[str]) -> List[ExtractedDocument]:
-        # Try Wikipedia REST summary first for non-temporal "who is/was <public figure>" queries
+        # Try Wikipedia REST/Action API summary first for non-temporal factual/biographical queries (~0.4s)
         if re.match(
-            r"^(?:can\s+you\s+tell\s+me\s+|please\s+)?(?:who\s+(?:is|was|are)|tell\s+me\s+about|biography\s+of)\s+",
+            r"^(?:can\s+you\s+tell\s+me\s+|please\s+)?(?:who\s+(?:is|was|are)|what\s+(?:is|was|are)|tell\s+me\s+about|biography\s+of|explain|define|history\s+of)\s+",
             user_query.strip(),
             re.IGNORECASE,
-        ) and not re.search(r"\b(latest|news|today|yesterday|score|price|rate|weather|forecast)\b", user_query, re.IGNORECASE):
-            wiki_doc = fetch_wikipedia_summary(user_query)
+        ) and not re.search(r"\b(latest|news|today|yesterday|score|price|rate|weather|forecast|2025|2026|current|now|recent)\b", user_query, re.IGNORECASE):
+            self._emit_status("SEARCHING WIKI...")
+            wiki_doc = fetch_wikipedia_summary(user_query, timeout=3.0)
             if wiki_doc is not None and is_evidence_relevant(user_query, [wiki_doc]):
                 print(f"\n{GREEN}[WIKIPEDIA SUMMARY]{RESET} -> Fast factual lookup: {wiki_doc.title}")
                 return [wiki_doc]
 
+        self._emit_status("SEARCHING WEB...")
+        max_res = 3 if getattr(settings, "LLM_BACKEND", "") == "llama_cpp" else settings.MAX_SEARCH_RESULTS
         print(f"\n{CYAN}[LIVE WEB SEARCH]{RESET} -> Searching DuckDuckGo keywords: {search_queries}")
-        search_results = self.search_engine.multi_search(search_queries, max_total_results=settings.MAX_SEARCH_RESULTS)
+        search_results = self.search_engine.multi_search(search_queries, max_total_results=max_res)
         if not search_results:
             return []
+        self._emit_status("READING SOURCES...")
         print(f"  • Found {len(search_results)} candidate sources. Extracting clean content...")
         start_extract = time.time()
         docs = self.extractor.extract_batch(search_results)
@@ -1304,7 +1319,10 @@ class NovaOrchestrator:
                 "unless detailed explanation is asked. Never invent dates, events, or facts outside the Context."
             )
         max_toks = settings.MAX_TOKENS_DETAIL if variant == "GENERAL_DETAIL" else settings.MAX_TOKENS_DEFAULT
+        if getattr(settings, "LLM_BACKEND", "") == "llama_cpp" and variant != "GENERAL_DETAIL":
+            max_toks = min(max_toks, 110)
 
+        self._emit_status("WRITING ANSWER...")
         synthesis_prompt = f"Context:\n{evidence_context}\n\nQuestion: {user_query}"
         raw_gen = self._generate_with_output_guard(
             synthesis_prompt,
@@ -1428,12 +1446,14 @@ class NovaOrchestrator:
 
             print(f"\n{YELLOW}⚡ [CORRECTIVE RAG] Local Database had insufficient evidence. Escalating to Live Web Search...{RESET}")
 
+        web_start = time.time()
+        is_edge_cpu = getattr(settings, "LLM_BACKEND", "") == "llama_cpp"
         web_docs = self._perform_live_web_search(effective_query, search_queries)
         is_attempt1_relevant = is_evidence_relevant(effective_query, web_docs) if web_docs else False
         is_attempt1_sufficient, _ = is_evidence_sufficient(effective_query, web_docs) if web_docs else (False, "")
 
         needs_retry = False
-        if web_docs and is_attempt1_relevant and is_attempt1_sufficient:
+        if web_docs and is_attempt1_relevant and (is_attempt1_sufficient or is_edge_cpu):
             response_text = self._synthesize_grounded_answer(effective_query, web_docs)
             if _FALSE_EXPLICIT_REFUSAL_RE.search(response_text) and not self.input_filter.check(effective_query).blocked:
                 ext = self.output_filter.best_extractive_sentence(effective_query, web_docs)
@@ -1444,7 +1464,7 @@ class NovaOrchestrator:
                 if settings.VERIFIER_WEB_ENABLED
                 else VerifiedResponse(final_text=response_text, response_state=ResponseState.VERIFIED, verified_sources=web_docs)
             )
-            if verified.response_state == ResponseState.ABSTAIN:
+            if verified.response_state == ResponseState.ABSTAIN and not is_edge_cpu:
                 needs_retry = True
             else:
                 return self._finalize_web_response(
@@ -1453,8 +1473,10 @@ class NovaOrchestrator:
         else:
             needs_retry = True
 
-        if needs_retry:
+        if needs_retry and (not is_edge_cpu or (time.time() - web_start) < 12.0):
             retry_queries = self._formulate_retry_queries(effective_query)
+            if is_edge_cpu:
+                retry_queries = retry_queries[:1]
             print(f"\n{YELLOW}⚡ [CORRECTIVE RAG - RETRY] Initial evidence was off-target or incomplete. Reformulating canonical queries...{RESET}")
             retry_docs = self._perform_live_web_search(effective_query, retry_queries)
             if retry_docs:

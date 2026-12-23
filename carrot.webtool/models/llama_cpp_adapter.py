@@ -27,7 +27,7 @@ class LlamaCppAdapter(BaseLLMAdapter):
         self,
         model_name: Optional[str] = None,
         base_url: Optional[str] = None,
-        timeout: int = 60,
+        timeout: int = 35,
     ):
         self.model_name = model_name or settings.SYNTHESIS_MODEL
         self.base_url = (base_url or settings.LLM_BASE_URL).rstrip("/")

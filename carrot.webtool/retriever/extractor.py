@@ -104,13 +104,13 @@ class WebContentExtractor:
                     error_message="Host unreachable or timed out within per-URL budget. Search snippet retained.",
                 )
 
-            # 1B. Optional Jina Reader only on HTTP block (401/403/429) with tight 3s timeout
-            if not downloaded:
+            # 1B. Optional Jina Reader only on HTTP block (401/403/429) when not running on low-power edge CPU
+            if not downloaded and getattr(settings, "LLM_BACKEND", "") != "llama_cpp":
                 try:
                     jina_res = fast_sess.get(
                         f"https://r.jina.ai/{url}",
                         headers={"User-Agent": settings.USER_AGENT},
-                        timeout=(2.0, 3.0),
+                        timeout=(1.5, 2.5),
                     )
                     if jina_res.status_code == 200 and len(jina_res.text.strip()) > 100:
                         clean_text = jina_res.text.strip()
@@ -205,7 +205,8 @@ class WebContentExtractor:
         if not search_results:
             return []
 
-        budget = float(total_budget_seconds or getattr(settings, "WEB_TOTAL_BUDGET_SECONDS", 6.0))
+        default_budget = 4.5 if getattr(settings, "LLM_BACKEND", "") == "llama_cpp" else float(getattr(settings, "WEB_TOTAL_BUDGET_SECONDS", 6.0))
+        budget = float(total_budget_seconds or default_budget)
         logger.info(f"Extracting {len(search_results)} web pages in parallel (budget={budget:.1f}s)...")
         docs_by_idx = {}
         by_future = {}
