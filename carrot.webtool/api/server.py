@@ -446,10 +446,16 @@ def create_app(
                 media_type="application/octet-stream",
             )
         target_url = None
+        pre_video_url = None
+        pre_audio_url = None
+        http_headers = None
         if id:
             entry = vv.get_video(id)
             if entry:
                 target_url = entry.get("url")
+                pre_video_url = entry.get("video_url")
+                pre_audio_url = entry.get("audio_url")
+                http_headers = entry.get("headers")
         elif url and is_safe_media_url(url):
             target_url = url
         if not target_url:
@@ -462,6 +468,9 @@ def create_app(
                 fps=fps,
                 max_seconds=max_seconds,
                 play_pi_audio=(audio.lower() == "pi"),
+                pre_video_url=pre_video_url,
+                pre_audio_url=pre_audio_url,
+                http_headers=http_headers,
             ),
             media_type="application/octet-stream",
         )
@@ -478,7 +487,7 @@ def create_app(
         if id:
             entry = vv.get_video(id)
             if entry:
-                target_url = entry.get("url")
+                target_url = entry.get("audio_url") or entry.get("url")
         elif url and is_safe_media_url(url):
             target_url = url
         if not target_url:

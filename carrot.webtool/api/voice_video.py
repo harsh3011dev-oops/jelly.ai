@@ -16,6 +16,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import time
 import uuid
 import wave
@@ -320,30 +321,162 @@ class VoiceVideoService:
     def get_video(self, vid: str) -> Optional[Dict[str, Any]]:
         return self._video_cache.get(vid)
 
+    def _extract_formats_from_info(self, info: Dict[str, Any]) -> Tuple[Optional[str], Optional[str], Optional[Dict[str, str]]]:
+        """Pick best fast-decode video stream (<=360p H.264/MP4 preferred) and audio stream URLs from yt-dlp JSON."""
+        entry = info["entries"][0] if isinstance(info.get("entries"), list) and info["entries"] else info
+        if not isinstance(entry, dict):
+            return None, None, None
+        http_headers = entry.get("http_headers") if isinstance(entry.get("http_headers"), dict) else None
+        fmts = entry.get("formats") or []
+
+        muxed_cands = []
+        vid_cands = []
+        aud_cands = []
+        for f in fmts:
+            furl = (f.get("url") or "").strip()
+            if not is_safe_media_url(furl):
+                continue
+            vcodec = str(f.get("vcodec") or "none").lower()
+            acodec = str(f.get("acodec") or "none").lower()
+            ext = str(f.get("ext") or "").lower()
+            proto = str(f.get("protocol") or "").lower()
+            h = int(f.get("height") or 0)
+            hdrs = f.get("http_headers") if isinstance(f.get("http_headers"), dict) else http_headers
+
+            # Skip storyboards / mhtml / drm
+            if ext == "mhtml" or vcodec == "images":
+                continue
+            is_https = proto in ("https", "http")
+            is_hls = "m3u8" in proto
+
+            if vcodec != "none" and acodec != "none":
+                score = (100 if is_https else 50) + (30 if 120 <= h <= 360 else (10 if h <= 480 else -10)) + (20 if ext == "mp4" else 0) + (15 if "avc" in vcodec or "h264" in vcodec else 0)
+                muxed_cands.append((score, furl, hdrs))
+            elif vcodec != "none":
+                # Prefer direct HTTPS 240p/360p H.264 (fast decode on Pi CPU & matches 160x128 TFT)
+                score = (
+                    (120 if is_https else (70 if is_hls else 0))
+                    + (40 if 140 <= h <= 360 else (20 if h <= 480 else 0))
+                    + (35 if "avc" in vcodec or "h264" in vcodec else (10 if "vp9" in vcodec else 0))
+                    + (15 if ext == "mp4" else 0)
+                )
+                vid_cands.append((score, furl, hdrs))
+            elif acodec != "none":
+                tbr = float(f.get("abr") or f.get("tbr") or 0.0)
+                score = (100 if is_https else (60 if is_hls else 0)) + (20 if ext in ("m4a", "mp4") else 0) + (tbr * 0.05)
+                aud_cands.append((score, furl, hdrs))
+
+        if muxed_cands:
+            muxed_cands.sort(key=lambda x: x[0], reverse=True)
+            _, best_u, best_h = muxed_cands[0]
+            return best_u, best_u, best_h
+
+        best_v_url, best_v_hdr = (None, http_headers)
+        if vid_cands:
+            vid_cands.sort(key=lambda x: x[0], reverse=True)
+            _, best_v_url, best_v_hdr = vid_cands[0]
+        elif is_safe_media_url(entry.get("url") or ""):
+            best_v_url = entry.get("url")
+
+        best_a_url = None
+        if aud_cands:
+            aud_cands.sort(key=lambda x: x[0], reverse=True)
+            best_a_url = aud_cands[0][1]
+
+        return best_v_url, best_a_url, best_v_hdr
+
     def resolve_video_query(self, query: str) -> Tuple[bool, Optional[str], Optional[str], Optional[str]]:
         """
         If query asks to open a link / play video:
         Returns (True, video_id, webpage_or_media_url, error_msg).
+        Pre-resolves direct video/audio streams via a single `yt-dlp -J` call so ESP32 playback starts immediately.
         """
         is_vid, direct_url, topic = detect_video_intent(query)
         if not is_vid:
             return False, None, None, None
 
         target_url = direct_url
-        if not target_url and topic:
+        video_url = None
+        audio_url = None
+        http_headers = None
+        resolved_title = topic or direct_url or ""
+
+        if direct_url and is_safe_media_url(direct_url):
+            path_lower = urlparse(direct_url).path.lower()
+            if any(path_lower.endswith(ext) for ext in (".mp4", ".webm", ".mkv", ".mov", ".avi", ".m3u8")):
+                video_url = direct_url
+                audio_url = direct_url
+            else:
+                info = self._ytdlp_dump_json(direct_url)
+                if info:
+                    entry = info["entries"][0] if isinstance(info.get("entries"), list) and info["entries"] else info
+                    if isinstance(entry, dict):
+                        resolved_title = entry.get("title") or resolved_title
+                        target_url = entry.get("webpage_url") or target_url
+                    video_url, audio_url, http_headers = self._extract_formats_from_info(info)
+        elif topic:
             if self._video_search_fn is not None:
                 target_url = self._video_search_fn(topic)
             else:
-                target_url = self._search_video_url(topic)
+                info = self._ytdlp_dump_json(f"ytsearch1:{topic}")
+                if info:
+                    entry = info["entries"][0] if isinstance(info.get("entries"), list) and info["entries"] else info
+                    if isinstance(entry, dict):
+                        wurl = (entry.get("webpage_url") or "").strip()
+                        if is_safe_media_url(wurl):
+                            target_url = wurl
+                        resolved_title = entry.get("title") or resolved_title
+                    video_url, audio_url, http_headers = self._extract_formats_from_info(info)
+                if not target_url:
+                    target_url = self._search_video_url(topic)
 
         if not target_url or not is_safe_media_url(target_url):
             return True, None, None, "I could not find a playable public video URL for that request."
 
-        vid = self.register_video(target_url, title=topic or direct_url or "")
+        vid = uuid.uuid4().hex[:10]
+        self._put_lru(
+            self._video_cache,
+            vid,
+            {
+                "url": target_url,
+                "video_url": video_url,
+                "audio_url": audio_url,
+                "headers": http_headers,
+                "title": resolved_title,
+                "created_at": time.time(),
+            },
+        )
         return True, vid, target_url, None
 
+    @staticmethod
+    def _find_ytdlp() -> Optional[str]:
+        found = shutil.which("yt-dlp")
+        if found:
+            return found
+        cand = Path(sys.executable).resolve().parent / "yt-dlp"
+        return str(cand) if cand.is_file() else None
+
+    def _ytdlp_dump_json(self, target: str) -> Optional[Dict[str, Any]]:
+        ytdlp = self._find_ytdlp()
+        if not ytdlp:
+            return None
+        try:
+            import json as _json
+            proc = subprocess.run(
+                [ytdlp, "--no-playlist", "--no-warnings", "-J", target],
+                capture_output=True,
+                text=True,
+                timeout=18,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout and proc.stdout.strip():
+                return _json.loads(proc.stdout)
+        except Exception:
+            return None
+        return None
+
     def _search_video_url(self, topic: str) -> Optional[str]:
-        ytdlp = shutil.which("yt-dlp")
+        ytdlp = self._find_ytdlp()
         if not ytdlp:
             return None
         try:
@@ -363,19 +496,29 @@ class VoiceVideoService:
         return None
 
     def resolve_direct_media_url(self, webpage_or_media_url: str) -> Optional[str]:
+        v_url, _ = self.resolve_media_streams(webpage_or_media_url)
+        return v_url
+
+    def resolve_media_streams(self, webpage_or_media_url: str) -> Tuple[Optional[str], Optional[str]]:
+        """Resolve (video_url, audio_url) including YouTube separate DASH H.264/M4A formats."""
         path_lower = urlparse(webpage_or_media_url).path.lower()
         if any(path_lower.endswith(ext) for ext in (".mp4", ".webm", ".mkv", ".mov", ".avi", ".m3u8")):
-            return webpage_or_media_url
-        ytdlp = shutil.which("yt-dlp")
+            return webpage_or_media_url, webpage_or_media_url
+        info = self._ytdlp_dump_json(webpage_or_media_url)
+        if info:
+            v_url, a_url, _ = self._extract_formats_from_info(info)
+            if v_url:
+                return v_url, (a_url or v_url)
+        ytdlp = self._find_ytdlp()
         if not ytdlp:
-            return webpage_or_media_url
+            return webpage_or_media_url, None
         try:
             proc = subprocess.run(
                 [
                     ytdlp,
                     "--no-playlist",
                     "-f",
-                    "best[height<=360][ext=mp4][acodec!=none]/best[height<=360][acodec!=none]/18/best",
+                    "bestvideo[height<=360][vcodec^=avc1]/bestvideo[height<=360]/best[vcodec!=none][height<=360]/best",
                     "-g",
                     webpage_or_media_url,
                 ],
@@ -387,10 +530,20 @@ class VoiceVideoService:
             for line in (proc.stdout or "").splitlines():
                 line = line.strip()
                 if is_safe_media_url(line):
-                    return line
+                    return line, None
         except Exception:
             pass
-        return webpage_or_media_url
+        return webpage_or_media_url, None
+
+    @staticmethod
+    def _ffmpeg_input_args(media_url: str, user_agent: Optional[str] = None) -> list[str]:
+        args = []
+        if media_url.startswith(("http://", "https://")):
+            if user_agent:
+                args += ["-user_agent", user_agent]
+            if ".m3u8" not in media_url.lower():
+                args += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2"]
+        return args
 
     def stream_esp32_frames(
         self,
@@ -401,6 +554,9 @@ class VoiceVideoService:
         max_seconds: int = 45,
         play_pi_audio: bool = False,
         demo: bool = False,
+        pre_video_url: Optional[str] = None,
+        pre_audio_url: Optional[str] = None,
+        http_headers: Optional[Dict[str, str]] = None,
     ) -> Iterator[bytes]:
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
@@ -432,25 +588,29 @@ class VoiceVideoService:
                     pass
             return
 
-        media_url = self.resolve_direct_media_url(source_url) or source_url
+        media_url = pre_video_url
+        audio_url = pre_audio_url
+        if not media_url:
+            media_url, resolved_aud = self.resolve_media_streams(source_url)
+            if not audio_url:
+                audio_url = resolved_aud
+        media_url = media_url or source_url
         if not is_safe_media_url(media_url):
             yield struct.pack("<I", 0)
             return
 
+        ua = (http_headers or {}).get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
         cmd = [ffmpeg, "-loglevel", "error", "-re"]
-        if media_url.startswith(("http://", "https://")):
-            cmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2"]
+        cmd += self._ffmpeg_input_args(media_url, user_agent=ua)
         cmd += [
             "-i",
             media_url,
             "-t",
             str(dur),
             "-vf",
-            f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2",
+            f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,format=yuvj420p",
             "-r",
             str(r),
-            "-pix_fmt",
-            "yuvj420p",
             "-f",
             "image2pipe",
             "-vcodec",
@@ -462,15 +622,17 @@ class VoiceVideoService:
         audio_ff = None
         audio_play = None
         if play_pi_audio:
+            aud_src = audio_url or media_url
             player = shutil.which("pw-play") or shutil.which("paplay") or shutil.which("aplay")
-            if player:
+            if player and is_safe_media_url(aud_src):
                 acmd = [ffmpeg, "-loglevel", "error", "-re"]
-                if media_url.startswith(("http://", "https://")):
-                    acmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2"]
-                acmd += ["-i", media_url, "-t", str(dur), "-vn", "-f", "wav", "-ac", "1", "-ar", "22050", "pipe:1"]
+                acmd += self._ffmpeg_input_args(aud_src, user_agent=ua)
+                acmd += ["-i", aud_src, "-t", str(dur), "-vn", "-f", "wav", "-ac", "1", "-ar", "22050", "pipe:1"]
                 audio_ff = subprocess.Popen(acmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
                 play_args = [player, "-"] if os.path.basename(player) != "aplay" else [player, "-q", "-"]
                 audio_play = subprocess.Popen(play_args, stdin=audio_ff.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if audio_ff.stdout is not None:
+                    audio_ff.stdout.close()
 
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         try:

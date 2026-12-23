@@ -99,6 +99,9 @@ enum AvatarState {
 AvatarState currentDrawnFrame = (AvatarState)-1;
 uint32_t    lastBlinkCycleMs  = 0;
 
+void drainMicBuffer(uint32_t ms = 260);
+void resetMicAndReady(const String &badge = "");
+
 // ── Display Helpers ───────────────────────────────────────────────────────
 bool tftJpgCallback(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t *bitmap) {
   if (y >= tft.height()) return false;
@@ -358,21 +361,28 @@ void playVideoFromUrl(const String &framesPath) {
   uint32_t framesRendered = 0;
 
   while (http.connected() || stream->available()) {
-    if (digitalRead(BTN_PTT) == LOW) break;
+    if (digitalRead(BTN_PTT) == LOW || Serial.available()) break;
     uint8_t hdr[4];
-    if (!readExactBytes(stream, hdr, 4, 12000)) break;
+    uint32_t hdrTimeout = (framesRendered == 0) ? 16000 : 8000;
+    if (!readExactBytes(stream, hdr, 4, hdrTimeout)) break;
     uint32_t frameLen = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) | ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
     if (frameLen == 0 || frameLen > MAX_JPG_FRAME_LEN) break;
     if (!readExactBytes(stream, jpgBuf, frameLen, 8000)) break;
     TJpgDec.drawJpg(0, 0, jpgBuf, frameLen);
     framesRendered++;
+    if ((framesRendered % 20) == 0) {
+      ArduinoOTA.handle();
+    }
   }
 
   http.end();
   tlsClient.stop();
   plainClient.stop();
   Serial.printf("[VIDEO] Rendered %u frames.\n", framesRendered);
-  showAvatar(AVATAR_IDLE, alwaysListen ? "ASK NEXT QUESTION" : "JELLY READY", ST77XX_GREEN, true);
+  if (framesRendered == 0) {
+    showAvatar(AVATAR_IDLE, "VIDEO NO FRAMES", ST77XX_RED, true);
+    delay(900);
+  }
 }
 
 // ── Pi Bluetooth Playback + Synchronized ESP32 TFT Lip-Sync ───────────────
@@ -467,6 +477,10 @@ void handleJellyResponse(const String &jsonBody, bool isVoiceResponse) {
   }
   if (framesUrl.length() > 0) {
     playVideoFromUrl(framesUrl);
+    resetMicAndReady("ASK NEXT QUESTION");
+  } else {
+    drainMicBuffer(220);
+    lastBlinkCycleMs = millis();
   }
 }
 
@@ -478,8 +492,13 @@ void sendTextQuery(const String &question, bool wantTts = true) {
   WiFiClientSecure tlsClient;
   HTTPClient http;
   http.setTimeout(45000);
-  if (!beginHttpUrl(http, plainClient, tlsClient, baseUrl + "/v1/chat")) return;
+  http.setReuse(false);
+  if (!beginHttpUrl(http, plainClient, tlsClient, baseUrl + "/v1/chat")) {
+    resetMicAndReady("CONN ERR - SPEAK");
+    return;
+  }
   http.addHeader("Content-Type", "application/json");
+  http.addHeader("Connection", "close");
 
   JsonDocument req;
   req["session_id"] = "esp32-s3-1";
@@ -491,16 +510,20 @@ void sendTextQuery(const String &question, bool wantTts = true) {
   int code = http.POST(payload);
   String resp = http.getString();
   http.end();
+  tlsClient.stop();
+  plainClient.stop();
 
   if (code == 200) {
     handleJellyResponse(resp, false);
   } else {
     Serial.printf("[API] /v1/chat HTTP %d: %s\n", code, resp.c_str());
     showAvatar(AVATAR_IDLE, "ERR HTTP " + String(code), ST77XX_RED, true);
+    delay(700);
+    resetMicAndReady("ASK NEXT QUESTION");
   }
 }
 
-void drainMicBuffer(uint32_t ms = 260) {
+void drainMicBuffer(uint32_t ms) {
   if (!micReady) return;
   uint8_t dump[512];
   uint32_t t0 = millis();
@@ -535,7 +558,8 @@ void calibrateMicFloor() {
   Serial.printf("[VAD] Calibrated AC ambient=%u -> threshold=%u\n", (unsigned)ambient, (unsigned)vadThreshold);
 }
 
-void resetMicAndReady(const String &badge = "") {
+void resetMicAndReady(const String &badge) {
+  while (digitalRead(BTN_PTT) == LOW) delay(15); // Ignore release after stopping playback/video
   delay(220); // let speaker tail settle so Jelly never hears herself
   drainMicBuffer(300);
   lastBlinkCycleMs = millis();
