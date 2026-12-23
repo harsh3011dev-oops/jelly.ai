@@ -611,7 +611,7 @@ class VoiceVideoService:
                 args += ["-user_agent", user_agent]
             if ".m3u8" not in media_url.lower():
                 args += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2"]
-        args += ["-probesize", "500k", "-analyzeduration", "1000000"]
+        args += ["-probesize", "2M", "-analyzeduration", "3000000"]
         return args
 
     def _register_video_proc(self, proc: Optional[subprocess.Popen]) -> None:
@@ -703,7 +703,7 @@ class VoiceVideoService:
             return
 
         ua = (http_headers or {}).get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-        cmd = [ffmpeg, "-loglevel", "error", "-threads", "2", "-fflags", "+nobuffer", "-flags", "low_delay", "-re"]
+        cmd = [ffmpeg, "-loglevel", "error", "-threads", "2", "-re"]
         cmd += self._ffmpeg_input_args(media_url, user_agent=ua)
         if start_pos > 0:
             cmd += ["-ss", str(start_pos)]
@@ -742,12 +742,24 @@ class VoiceVideoService:
                 self._register_video_proc(audio_ff)
                 self._register_video_proc(audio_play)
 
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self._register_video_proc(proc)
+        yielded = 0
         try:
             assert proc.stdout is not None
-            yield from iter_mjpeg_to_esp32_frames(proc.stdout)
+            for pkt in iter_mjpeg_to_esp32_frames(proc.stdout):
+                if len(pkt) > 4:
+                    yielded += 1
+                yield pkt
         finally:
+            stderr_tail = ""
+            if proc.stderr is not None:
+                try:
+                    stderr_tail = proc.stderr.read().decode("utf-8", "ignore").strip()[-300:]
+                except Exception:
+                    pass
+            if yielded == 0 and stderr_tail:
+                print(f"[VIDEO_FFMPEG_ERR] {stderr_tail}")
             for p in (proc, audio_play, audio_ff):
                 self._unregister_video_proc(p)
                 if p is not None:

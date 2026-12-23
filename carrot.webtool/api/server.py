@@ -175,7 +175,7 @@ def create_app(
         mres = media.handle_query(
             message,
             allow_music_playback=True,
-            llm_adapter=getattr(orch, "router_llm", None),
+            llm_adapter=None,
         )
         if mres.handled:
             latency_ms = int((time.time() - t0) * 1000)
@@ -376,7 +376,7 @@ def create_app(
             mres = media.handle_query(
                 active_query,
                 allow_music_playback=True,
-                llm_adapter=getattr(orch, "router_llm", None),
+                llm_adapter=None,
             )
             if mres.handled:
                 sq_m: queue.Queue = queue.Queue()
