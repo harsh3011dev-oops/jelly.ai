@@ -46,6 +46,22 @@ VIDEO_STOP_RE = re.compile(
 )
 
 
+WAKE_WORD_RE = re.compile(
+    r"^\s*(?:hey\s+|hi\s+|hello\s+|ok(?:ay)?\s+|yo\s+)*"
+    r"(?:jelly|jely|jellie|gelly|geli|shelly|kelly)"
+    r"(?:\s+(?:please|hello|hi|listen|wake\s+up))?\s*[.!?]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def detect_wake_intent(message: str) -> bool:
+    """Return True when the user calls only the wake word ('Jelly' / 'Hey Jelly')."""
+    text = (message or "").strip()
+    if not text:
+        return False
+    return bool(WAKE_WORD_RE.search(text))
+
+
 def detect_video_stop_intent(message: str) -> bool:
     """Return True when the user asks to stop/pause/close the currently playing video."""
     text = (message or "").strip()
@@ -165,7 +181,8 @@ def split_ready_tts_chunks(buf: str, min_sentence_chars: int = 18, clause_flush_
 
 
 NEXT_QUESTION_PROMPT = "Please ask your next question."
-VIDEO_STOPPED_PROMPT = "Video stopped. Please ask your next question."
+WAKE_PROMPT = "Yes, what should I do?"
+VIDEO_STOPPED_PROMPT = "Video stopped. What should I do next?"
 
 _STT_NOISE_PHRASES = {
     "you", "yeah", "yes", "no", "ok", "okay", "oh", "uh", "um", "hmm", "hm",
@@ -175,10 +192,10 @@ _STT_NOISE_PHRASES = {
 
 
 _CAMPUS_WHISPER_PROMPT = (
-    "stop this video, stop video, stop playing, "
+    "Jelly, hey jelly, stop the video, stop this video, stop video, stop playing, "
     "PIET, Panipat Institute of Engineering and Technology, Samalkha, Kurukshetra University, "
     "BTech, CSE, AIML, HOD, Chairman Hari Om Tayal, Rakesh Tayal, Shubham Tayal, "
-    "Jelly, CSK, Chennai Super Kings, IPL."
+    "CSK, Chennai Super Kings, IPL."
 )
 
 _CAMPUS_CTX_WORDS = (
@@ -220,7 +237,8 @@ def is_clear_transcript(text: str) -> bool:
     words = [w for w in cleaned.split() if len(w) >= 2]
     # Require at least 2 meaningful words unless it's a clear greeting/stop/command word
     if len(words) < 2 and cleaned not in {
-        "hello", "hi", "hey", "jelly", "help", "stop", "pause", "cancel", "close", "quit", "band", "roko",
+        "hello", "hi", "hey", "jelly", "jely", "jellie", "gelly", "geli", "shelly", "kelly",
+        "help", "stop", "pause", "cancel", "close", "quit", "band", "roko",
     }:
         return False
     return True

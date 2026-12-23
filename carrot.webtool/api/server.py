@@ -27,10 +27,12 @@ if str(PROJECT_ROOT) not in sys.path:
 from api.voice_video import (
     NEXT_QUESTION_PROMPT,
     VIDEO_STOPPED_PROMPT,
+    WAKE_PROMPT,
     VoiceVideoService,
     clean_text_for_tts,
     compute_lipsync_timeline,
     detect_video_stop_intent,
+    detect_wake_intent,
     is_safe_media_url,
     split_ready_tts_chunks,
     wav_to_pcm16,
@@ -119,6 +121,22 @@ def create_app(
         orch = get_orch()
         vv = get_voice()
         t0 = time.time()
+
+        if detect_wake_intent(message):
+            latency_ms = int((time.time() - t0) * 1000)
+            tts_id = vv.synthesize_and_cache(WAKE_PROMPT) if want_tts else None
+            return ChatResponse(
+                answer=WAKE_PROMPT,
+                route="WAKE_ACK",
+                sources=[],
+                blocked=False,
+                latency_ms=latency_ms,
+                truth_state="VERIFIED",
+                action={"type": "wake"},
+                tts_audio_url=f"/v1/tts/{tts_id}.wav" if tts_id else None,
+                tts_pcm_url=f"/v1/tts/{tts_id}.pcm" if tts_id else None,
+                tts_pi_play_url=f"/v1/tts/{tts_id}/play_pi" if tts_id else None,
+            )
 
         if detect_video_stop_intent(message):
             vv.stop_active_video()
@@ -257,6 +275,7 @@ def create_app(
         request: Request,
         sample_rate: int = Query(default=16000, ge=8000, le=48000),
         fps: int = Query(default=12, ge=4, le=20),
+        during_video: bool = Query(default=False),
     ):
         """
         Real-time streaming voice endpoint (NDJSON):
@@ -271,7 +290,6 @@ def create_app(
 
         vv = get_voice()
         orch = get_orch()
-        vv.stop_active_video()
         raw_body = await request.body()
         if not raw_body:
             raise HTTPException(status_code=400, detail="Empty audio payload")
@@ -287,7 +305,33 @@ def create_app(
                 yield json.dumps({"event": "done", "route": "STT_EMPTY", "answer": ""}) + "\n"
                 return
 
+            if during_video and not detect_video_stop_intent(transcript):
+                yield json.dumps({"event": "transcript", "text": transcript}) + "\n"
+                yield json.dumps({"event": "done", "route": "VIDEO_CONTINUE", "answer": ""}) + "\n"
+                return
+
+            vv.stop_active_video()
             yield json.dumps({"event": "transcript", "text": transcript}) + "\n"
+
+            if detect_wake_intent(transcript):
+                wake_audio = vv.get_cached_prompt_audio(WAKE_PROMPT, fps=fps)
+                if wake_audio is not None:
+                    w_wav, w_lips = wake_audio
+                    started = vv.start_wav_playback_process(w_wav)
+                    yield json.dumps({
+                        "event": "speak",
+                        "playing_on_pi": started is not None,
+                        "fps": fps,
+                        "lips": w_lips,
+                        "duration_ms": int(len(w_lips) * 1000 / max(1, fps)),
+                        "text": WAKE_PROMPT,
+                        "is_prompt": True,
+                    }) + "\n"
+                    if started is not None:
+                        vv._cleanup_playback(started[0], started[1])
+                yield json.dumps({"event": "ready", "text": "LISTENING..."}) + "\n"
+                yield json.dumps({"event": "done", "route": "WAKE_ACK", "answer": WAKE_PROMPT}) + "\n"
+                return
 
             if detect_video_stop_intent(transcript):
                 vv.stop_active_video()

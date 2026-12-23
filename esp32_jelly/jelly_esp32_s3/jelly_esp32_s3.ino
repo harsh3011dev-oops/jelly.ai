@@ -108,11 +108,15 @@ struct VideoMicMon {
   uint32_t peakAmp      = 0;
   uint8_t  streak       = 0;
   bool     readyToSend  = false;
+  uint32_t lastPollMs   = 0;
+  uint64_t floorSum     = 0;
+  uint32_t floorCount   = 0;
+  uint32_t videoFloor   = 0;
 };
 
 void drainMicBuffer(uint32_t ms = 260);
 void resetMicAndReady(const String &badge = "");
-String postVoiceBufferAndRespond(size_t recordedBytes);
+String postVoiceBufferAndRespond(size_t recordedBytes, bool duringVideo = false);
 void pushPreRoll(const uint8_t *data, size_t n);
 size_t copyPreRollToRecBuf();
 void pollVideoMicStep(VideoMicMon &vm, uint32_t framesRendered);
@@ -325,55 +329,88 @@ void playPcmFromUrl(const String &ttsPcmPath) {
 // ── Video Frame Stream Player (Landscape 160x128 ST7735 + Voice Stop) ─────
 void pollVideoMicStep(VideoMicMon &vm, uint32_t framesRendered) {
   if (!alwaysListen || !micReady || !recBuf || vm.readyToSend) return;
-  uint8_t chunk[256]; // 8 ms @ 16 kHz s16le mono
-  size_t got = i2sMic.readBytes((char *)chunk, sizeof(chunk));
-  if (got == 0) return;
+  uint32_t nowMs = millis();
+  if ((uint32_t)(nowMs - vm.lastPollMs) < 14) return;
+  vm.lastPollMs = nowMs;
 
-  uint32_t triggerThresh = max((uint32_t)950, (uint32_t)(vadThreshold + 150));
-  if (!vm.capturing) {
-    pushPreRoll(chunk, got);
-    if (framesRendered < 15) return; // Wait ~1.2s after video starts
+  i2s_chan_handle_t rxChan = i2sMic.rxChan();
+  if (!rxChan) return;
+
+  // Non-blocking (timeout=0) DMA drain so WiFi/TLS/SPI rendering NEVER stalls or logs timeouts
+  static uint32_t raw32[240];
+  static int16_t  pcm16[240];
+
+  for (int b = 0; b < 2 && !vm.readyToSend; b++) {
+    size_t bytesRead = 0;
+    if (i2s_channel_read(rxChan, raw32, sizeof(raw32), &bytesRead, 0) != ESP_OK || bytesRead < 4) {
+      break;
+    }
+    size_t samples = min((size_t)(bytesRead / 4), (size_t)240);
+    for (size_t i = 0; i < samples; i++) {
+      pcm16[i] = (int16_t)(raw32[i] >> 16);
+    }
+    const uint8_t *chunk = (const uint8_t *)pcm16;
+    size_t got = samples * sizeof(int16_t);
     uint32_t amp = chunkAbsMean(chunk, got);
-    if (amp >= triggerThresh) {
-      vm.streak++;
-    } else {
-      vm.streak = 0;
-    }
-    if (vm.streak >= 10) { // ~80ms clear speech
-      vm.capturing    = true;
-      vm.recorded     = copyPreRollToRecBuf();
-      vm.tStartMs     = millis();
-      vm.lastVoiceMs  = vm.tStartMs;
-      vm.activeChunks = 1;
-      vm.peakAmp      = amp;
-      if (tftReady) tft.drawFastHLine(0, 0, 160, ST77XX_CYAN);
-      Serial.printf("[VIDEO_VAD] Listening for voice command (amp=%u >= %u)...\n", (unsigned)amp, (unsigned)triggerThresh);
-    }
-    return;
-  }
 
-  size_t capLimit = min(MAX_REC_BYTES, (size_t)112000); // up to 3.5s command
-  size_t copyN = min(got, capLimit > vm.recorded ? (capLimit - vm.recorded) : 0);
-  if (copyN > 0) {
-    memcpy(recBuf + vm.recorded, chunk, copyN);
-    vm.recorded += copyN;
-  }
-  uint32_t amp = chunkAbsMean(chunk, got);
-  if (amp > vm.peakAmp) vm.peakAmp = amp;
-  if (amp >= (uint32_t)(triggerThresh * 80 / 100)) vm.activeChunks++;
-  uint32_t silThresh = max((uint32_t)450, (uint32_t)(triggerThresh * 60 / 100));
-  if (amp >= silThresh) vm.lastVoiceMs = millis();
+    if (framesRendered < 24) {
+      pushPreRoll(chunk, got);
+      vm.floorSum += amp;
+      vm.floorCount++;
+      vm.videoFloor = (uint32_t)(vm.floorSum / vm.floorCount);
+      continue;
+    }
 
-  uint32_t durMs = millis() - vm.tStartMs;
-  if ((millis() - vm.lastVoiceMs >= 550 && durMs >= 500) || vm.recorded >= capLimit) {
-    if (durMs >= 450 && vm.activeChunks >= 5 && vm.peakAmp >= triggerThresh) {
-      vm.readyToSend = true;
-      Serial.printf("[VIDEO_VAD] Captured voice command (%u bytes, %ums) -> checking with Pi...\n",
-                    (unsigned)vm.recorded, (unsigned)durMs);
-    } else {
-      vm.capturing = false;
-      vm.recorded  = 0;
-      vm.streak    = 0;
+    uint32_t baseGate = max((uint32_t)1650, (uint32_t)(vadThreshold * 18 / 10));
+    uint32_t floorEst = vm.videoFloor > 0 ? vm.videoFloor : (vadThreshold / 2);
+    uint32_t dynGate  = (uint32_t)(floorEst * 21 / 10 + 500);
+    uint32_t triggerThresh = min((uint32_t)3400, max(baseGate, dynGate));
+
+    if (!vm.capturing) {
+      pushPreRoll(chunk, got);
+      if (amp < triggerThresh) {
+        vm.videoFloor = vm.videoFloor ? ((vm.videoFloor * 31 + amp) / 32) : amp;
+      }
+      if (amp >= triggerThresh) {
+        vm.streak++;
+      } else {
+        vm.streak = 0;
+      }
+      if (vm.streak >= 8) { // ~120ms sustained close-mic voice above speaker floor
+        vm.capturing    = true;
+        vm.recorded     = copyPreRollToRecBuf();
+        vm.tStartMs     = millis();
+        vm.lastVoiceMs  = vm.tStartMs;
+        vm.activeChunks = 1;
+        vm.peakAmp      = amp;
+        Serial.printf("[VIDEO_VAD] Listening (amp=%u >= thresh=%u, floor=%u)...\n",
+                      (unsigned)amp, (unsigned)triggerThresh, (unsigned)vm.videoFloor);
+      }
+      continue;
+    }
+
+    size_t capLimit = min(MAX_REC_BYTES, (size_t)89600); // up to ~2.8s voice command
+    size_t copyN = min(got, capLimit > vm.recorded ? (capLimit - vm.recorded) : 0);
+    if (copyN > 0) {
+      memcpy(recBuf + vm.recorded, chunk, copyN);
+      vm.recorded += copyN;
+    }
+    if (amp > vm.peakAmp) vm.peakAmp = amp;
+    if (amp >= (uint32_t)(triggerThresh * 85 / 100)) vm.activeChunks++;
+    uint32_t silThresh = max((uint32_t)650, (uint32_t)(triggerThresh * 60 / 100));
+    if (amp >= silThresh) vm.lastVoiceMs = millis();
+
+    uint32_t durMs = millis() - vm.tStartMs;
+    if ((millis() - vm.lastVoiceMs >= 450 && durMs >= 550) || vm.recorded >= capLimit) {
+      if (durMs >= 550 && vm.activeChunks >= 8 && vm.peakAmp >= (uint32_t)(triggerThresh * 110 / 100)) {
+        vm.readyToSend = true;
+        Serial.printf("[VIDEO_VAD] Command captured (%u bytes, %ums, peak=%u) -> checking with Pi...\n",
+                      (unsigned)vm.recorded, (unsigned)durMs, (unsigned)vm.peakAmp);
+      } else {
+        vm.capturing = false;
+        vm.recorded  = 0;
+        vm.streak    = 0;
+      }
     }
   }
 }
@@ -464,7 +501,6 @@ void playVideoFromUrl(const String &framesPath) {
     VideoMicMon vm;
     if (micReady) {
       drainMicBuffer(60);
-      i2sMic.setTimeout(15);
     }
 
     while (http.connected() || stream->available()) {
@@ -477,28 +513,25 @@ void playVideoFromUrl(const String &framesPath) {
       if (!readExactBytes(stream, jpgBuf, frameLen, 12000, &vm, framesRendered)) break;
       TJpgDec.drawJpg(0, 0, jpgBuf, frameLen);
       framesRendered++;
-      for (int k = 0; k < 2 && !stream->available() && !vm.readyToSend; k++) {
-        pollVideoMicStep(vm, framesRendered);
-      }
+      pollVideoMicStep(vm, framesRendered);
       if (vm.readyToSend) break;
       if ((framesRendered % 60) == 0) {
         ArduinoOTA.handle();
       }
     }
 
-    if (micReady) i2sMic.setTimeout(1000);
     http.end();
     tlsClient.stop();
     plainClient.stop();
     Serial.printf("[VIDEO] Rendered %u frames.\n", framesRendered);
 
     if (vm.readyToSend && vm.recorded > 0) {
-      String doneRoute = postVoiceBufferAndRespond(vm.recorded);
-      if (doneRoute == "STT_EMPTY" && framesPath.indexOf("demo=") < 0) {
+      String doneRoute = postVoiceBufferAndRespond(vm.recorded, true);
+      if ((doneRoute == "STT_EMPTY" || doneRoute == "VIDEO_CONTINUE") && framesPath.indexOf("demo=") < 0) {
         resumeOffsetSec += max(1, (int)(framesRendered / 12));
-        continue; // Random speaker sound/explosion -> seamlessly resume video
+        continue; // Random speaker sound/dialogue -> seamlessly keep playing video
       }
-      return; // User said 'stop this video' (VIDEO_STOP) or asked a new question!
+      return; // User said 'stop the video' (VIDEO_STOP)!
     }
 
     if (framesRendered == 0) {
@@ -692,7 +725,7 @@ void resetMicAndReady(const String &badge) {
   showAvatar(AVATAR_IDLE, label, ST77XX_GREEN, true);
 }
 
-String postVoiceBufferAndRespond(size_t recordedBytes) {
+String postVoiceBufferAndRespond(size_t recordedBytes, bool duringVideo) {
   if (recordedBytes < (AUDIO_SAMPLE_RATE * 2 * 40 / 100)) { // < 0.40s
     showAvatar(AVATAR_IDLE, alwaysListen ? "READY (SPEAK)" : "JELLY READY", ST77XX_GREEN, true);
     drainMicBuffer(120);
@@ -709,6 +742,7 @@ String postVoiceBufferAndRespond(size_t recordedBytes) {
   if (piAudioMode) {
     http.useHTTP10(true);
     String url = baseUrl + "/v1/voice/stream?sample_rate=" + String(AUDIO_SAMPLE_RATE) + "&fps=12";
+    if (duringVideo) url += "&during_video=1";
     if (!beginHttpUrl(http, plainClient, tlsClient, url)) {
       resetMicAndReady("CONN ERR - SPEAK");
       return "CONN_ERR";
