@@ -115,14 +115,14 @@ void drawStatusBar(const String &label, uint16_t dotColor) {
   tft.setTextSize(1);
   tft.setTextColor(ST77XX_WHITE);
   tft.setCursor(16, h - 12);
-  tft.print(label.substring(0, 18));
+  tft.print(label.substring(0, 23));
 }
 
 void showAvatar(AvatarState st, const String &badgeText, uint16_t badgeColor, bool forceRedraw = false) {
   if (!tftReady) return;
   if (!forceRedraw && st == currentDrawnFrame) return;
 
-  tft.setRotation(0); // 128x160 portrait
+  tft.setRotation(1); // Landscape 160x128 upright on OceanLabz Expansion PCB
   const uint8_t *ptr = FRAME_IDLE;
   size_t len = FRAME_IDLE_LEN;
   switch (st) {
@@ -143,9 +143,9 @@ void showAvatar(AvatarState st, const String &badgeText, uint16_t badgeColor, bo
 
 void drawNoticeOverlay(const String &title, const String &body, uint16_t color) {
   if (!tftReady) return;
-  tft.setRotation(0);
+  tft.setRotation(1);
   tft.fillScreen(ST77XX_BLACK);
-  tft.fillRect(0, 0, 128, 18, 0x000F);
+  tft.fillRect(0, 0, 160, 18, 0x000F);
   tft.setTextWrap(false);
   tft.setTextSize(1);
   tft.setTextColor(color);
@@ -722,9 +722,9 @@ void setup() {
   }
 
   tftSPI.begin(TFT_SCK, -1, TFT_MOSI, TFT_CS);
-  tft.initR(INITR_BLACKTAB);
+  tft.initR(INITR_REDTAB);
   tft.setSPISpeed(27000000);
-  tft.setRotation(0); // Portrait 128x160 for Jelly avatar
+  tft.setRotation(1); // Landscape 160x128 upright on OceanLabz Expansion PCB
   tft.fillScreen(ST77XX_BLACK);
   TJpgDec.setJpgScale(1);
   TJpgDec.setCallback(tftJpgCallback);

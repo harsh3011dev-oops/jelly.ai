@@ -375,6 +375,26 @@ class VoiceVideoService:
                 pass
 
     # ── STT ────────────────────────────────────────────────────────────────
+    def _wav_to_float32_16k(self, wav_bytes: bytes):
+        import numpy as np
+
+        sr = 16000
+        ch = 1
+        pcm_raw = wav_bytes
+        if len(wav_bytes) >= 12 and wav_bytes[:4] == b"RIFF":
+            with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                sr = wf.getframerate() or 16000
+                ch = wf.getnchannels() or 1
+                sw = wf.getsampwidth()
+                if sr != 16000 or ch != 1 or sw != 2:
+                    wav_16k = self._resample_wav_16k(wav_bytes)
+                    with wave.open(io.BytesIO(wav_16k), "rb") as wf2:
+                        pcm_raw = wf2.readframes(wf2.getnframes())
+                else:
+                    pcm_raw = wf.readframes(wf.getnframes())
+        usable = len(pcm_raw) - (len(pcm_raw) % 2)
+        return np.frombuffer(pcm_raw[:usable], dtype=np.int16).astype(np.float32) / 32768.0
+
     def transcribe(self, audio_bytes: bytes, sample_rate: int = 16000) -> str:
         wav_bytes = ensure_wav_bytes(audio_bytes, sample_rate=sample_rate)
         if self._stt_fn is not None:
@@ -389,7 +409,10 @@ class VoiceVideoService:
             model_name = os.getenv("JELLY_STT_MODEL", "tiny.en")
             self._whisper_model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=4)
 
-        segments, _ = self._whisper_model.transcribe(io.BytesIO(wav_bytes), beam_size=1, vad_filter=True)
+        audio_f32 = self._wav_to_float32_16k(wav_bytes)
+        if len(audio_f32) == 0:
+            return ""
+        segments, _ = self._whisper_model.transcribe(audio_f32, beam_size=1, vad_filter=True)
         return " ".join(seg.text.strip() for seg in segments if seg.text).strip()
 
     # ── TTS ────────────────────────────────────────────────────────────────
