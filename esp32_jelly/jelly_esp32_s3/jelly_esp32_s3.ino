@@ -226,13 +226,18 @@ String makeFullUrl(const String &pathOrUrl) {
 uint32_t chunkAbsMean(const uint8_t *pcmBytes, size_t nBytes) {
   size_t samples = nBytes / 2;
   if (samples == 0) return 0;
-  uint64_t sum = 0;
+  int64_t dcSum = 0;
   const int16_t *s = (const int16_t *)pcmBytes;
   for (size_t i = 0; i < samples; i++) {
-    int32_t v = s[i];
-    sum += (v < 0 ? -v : v);
+    dcSum += s[i];
   }
-  return (uint32_t)(sum / samples);
+  int32_t dc = (int32_t)(dcSum / (int64_t)samples);
+  uint64_t acSum = 0;
+  for (size_t i = 0; i < samples; i++) {
+    int32_t v = s[i] - dc;
+    acSum += (v < 0 ? -v : v);
+  }
+  return (uint32_t)(acSum / samples);
 }
 
 void playPcmFromUrl(const String &ttsPcmPath) {
@@ -484,11 +489,12 @@ void drainMicBuffer(uint32_t ms = 260) {
 
 void calibrateMicFloor() {
   if (!micReady) return;
+  drainMicBuffer(250);
   uint8_t tmp[512];
   uint64_t sum = 0;
   uint32_t count = 0;
   uint32_t t0 = millis();
-  while (millis() - t0 < 450) {
+  while (millis() - t0 < 500) {
     size_t got = i2sMic.readBytes((char *)tmp, sizeof(tmp));
     if (got > 0) {
       sum += chunkAbsMean(tmp, got);
@@ -497,9 +503,9 @@ void calibrateMicFloor() {
       delay(4);
     }
   }
-  uint32_t ambient = count ? (uint32_t)(sum / count) : 200;
-  vadThreshold = max((uint32_t)550, min((uint32_t)3500, (uint32_t)(ambient * 2.5f + 180)));
-  Serial.printf("[VAD] Calibrated ambient=%u -> trigger_threshold=%u\n", (unsigned)ambient, (unsigned)vadThreshold);
+  uint32_t ambient = count ? (uint32_t)(sum / count) : 120;
+  vadThreshold = max((uint32_t)450, min((uint32_t)3500, (uint32_t)(ambient * 3.5f + 220)));
+  Serial.printf("[VAD] Calibrated AC ambient=%u -> trigger_threshold=%u\n", (unsigned)ambient, (unsigned)vadThreshold);
 }
 
 void postVoiceBufferAndRespond(size_t recordedBytes) {
@@ -569,7 +575,7 @@ void pollHandsFreeVad() {
   } else {
     vadSpeechStreak = 0;
   }
-  if (vadSpeechStreak < 3) return; // Need ~48ms continuous speech to trigger
+  if (vadSpeechStreak < 4) return; // Need ~64ms continuous voice to trigger
 
   Serial.printf("[VAD] Speech detected (amp=%u >= %u) -> Listening...\n", (unsigned)amp, (unsigned)vadThreshold);
   showAvatar(AVATAR_LISTEN, "LISTENING...", ST77XX_CYAN, true);
@@ -684,6 +690,12 @@ void handleSerialLine(String line) {
     Serial.println("[CFG] Hands-free voice listening OFF (use BOOT button)");
   } else if (line == "RECAL_MIC") {
     calibrateMicFloor();
+  } else if (line.startsWith("SET_VAD ")) {
+    uint32_t val = (uint32_t)line.substring(8).toInt();
+    if (val >= 150 && val <= 6000) {
+      vadThreshold = val;
+      Serial.printf("[CFG] VAD threshold manually set to %u\n", (unsigned)vadThreshold);
+    }
   } else if (line == "STATUS") {
     Serial.printf("SSID=%s | WIFI=%s | AUDIO=%s | VAD=%s(%u) | URL=%s | PSRAM=%d | FREE_PSRAM=%u\n",
                   wifiSsid.c_str(),
