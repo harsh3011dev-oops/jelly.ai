@@ -113,6 +113,7 @@ void drawStatusBar(const String &label, uint16_t dotColor) {
   if (!tftReady) return;
   int h = tft.height();
   int w = tft.width();
+  tft.drawFastHLine(0, h - 19, w, dotColor);
   tft.fillRect(0, h - 18, w, 18, 0x0842);
   tft.fillCircle(8, h - 9, 3, dotColor);
   tft.setTextWrap(false);
@@ -917,11 +918,14 @@ void setup() {
   }
 
   tftSPI.begin(TFT_SCK, -1, TFT_MOSI, TFT_CS);
-  tft.initR(INITR_REDTAB);
+  // IMPORTANT: Use INITR_BLACKTAB (0x02), NOT INITR_REDTAB (0x01 == INITR_144GREENTAB in Adafruit_ST7735,
+  // which clips the display to 128x128 leaving a 32px static strip and swaps Red/Blue via BGR mode).
+  tft.initR(INITR_BLACKTAB);
   tft.setSPISpeed(27000000);
-  tft.setRotation(1); // Landscape 160x128 upright on OceanLabz Expansion PCB
+  tft.setRotation(1); // Landscape 160x128 upright on OceanLabz Expansion PCB (RGB order, full 160x128)
   tft.fillScreen(ST77XX_BLACK);
   TJpgDec.setJpgScale(1);
+  TJpgDec.setSwapBytes(false);
   TJpgDec.setCallback(tftJpgCallback);
   tftReady = true;
 
