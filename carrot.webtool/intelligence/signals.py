@@ -360,6 +360,33 @@ def analyze_signals(query: str) -> SignalAnalysis:
             )
 
     # 4A-bis. Fast-path for Public-Figure / Biographical queries -> INDIA_KB -> WEB_SEARCH (never model memory)
+    # 4A-bis. Fast-path for Public-Figure / Officeholder / Biographical queries -> INDIA_KB -> WEB_SEARCH (0ms router!)
+    is_officeholder_q = bool(
+        re.search(
+            r"\b(?:who\s+is\s+(?:the\s+)?(?:new|current)\s+(?:prime\s+minister|chief\s+minister|president|governor|head\s+coach|coach|captain|ceo|chairman|director|mentor)\s+of\b|"
+            r"who\s+is\s+(?:the\s+)?(?:prime\s+minister|chief\s+minister|president|governor|ceo|head\s+coach|captain)\s+of\b)",
+            clean_query,
+            re.IGNORECASE,
+        )
+    )
+    if is_officeholder_q:
+        return SignalAnalysis(
+            is_conclusive=True,
+            decision=RoutingDecision(
+                original_query=query,
+                primary_route=RouteType.WEB_SEARCH,
+                intent=QueryIntent.FACTUAL,
+                volatility=KnowledgeVolatility.HIGH,
+                is_time_sensitive=True,
+                requires_citations=True,
+                confidence=0.98,
+                reasoning="Tier 0: Current officeholder/leadership query routes directly to live WEB_SEARCH (0ms routing).",
+                search_queries=[clean_query],
+                tier_source="TIER_0_RULES",
+            ),
+            has_temporal_trigger=True,
+        )
+
     if PUBLIC_FIGURE_PATTERN.search(clean_query) and not TEMPORAL_REGEX.search(clean_query):
         return SignalAnalysis(
             is_conclusive=True,

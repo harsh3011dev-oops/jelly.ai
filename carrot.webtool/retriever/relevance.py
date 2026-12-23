@@ -97,6 +97,7 @@ def evaluate_relevance(query: str, doc: ExtractedDocument) -> float:
         "the", "in", "of", "a", "an", "for", "to", "and", "exact", "maximum", "did",
         "it", "does", "can", "you", "find", "official", "announcement", "component",
         "today", "todays", "now", "currently", "latest", "news", "headlines", "breaking",
+        "current", "new",
     }
     query_tokens = [w for w in re.findall(r"\b[a-zA-Z0-9\-]+\b", query_lower) if w not in stopwords and len(w) > 1]
 
@@ -118,17 +119,42 @@ def evaluate_relevance(query: str, doc: ExtractedDocument) -> float:
         if t in content_lower or (t in COMMON_ACRONYMS and COMMON_ACRONYMS[t] in content_lower):
             content_matches += 1
 
-    # Base entity bonus
+    # Base entity bonus + role-phrase accuracy gate (prevents 'Constitutional Court of Pakistan' matching 'PM of Pakistan')
     profile = extract_entity_profile(query)
     base_bonus = 0.0
     if profile.base_name and (profile.base_name in title_lower or profile.base_name in url_lower):
         base_bonus += 20.0
 
+    role_penalty = 0.0
+    if re.match(r"^\s*photo\s*:", title_lower) or "/news_photos/" in url_lower:
+        role_penalty -= 45.0
+    role_checks = (
+        ("prime minister", ("prime minister", "pm ")),
+        ("chief minister", ("chief minister",)),
+        ("president", ("president",)),
+        ("head coach", ("head coach", "coach")),
+        ("coach", ("coach",)),
+        ("ceo", ("ceo", "chief executive")),
+        ("directed", ("directed by", "director")),
+        ("director", ("director", "directed by")),
+        ("price", ("price", "rate", "₹", "per gram")),
+        ("rate", ("rate", "price", "₹", "per gram")),
+    )
+    for phrase, alts in role_checks:
+        if phrase in query_lower:
+            if any(a in title_lower for a in alts):
+                base_bonus += 20.0
+            elif any(a in content_lower for a in alts):
+                base_bonus += 10.0
+            else:
+                role_penalty -= 40.0
+            break
+
     title_score = (title_matches / len(query_tokens)) * 45.0
     url_score = (url_matches / len(query_tokens)) * 20.0
     content_score = (content_matches / len(query_tokens)) * 35.0
 
-    return min(100.0, title_score + url_score + content_score + base_bonus)
+    return max(0.0, min(100.0, title_score + url_score + content_score + base_bonus + role_penalty))
 
 
 def evaluate_sufficiency(query: str, doc: ExtractedDocument, requested_attr: Optional[str] = None) -> Tuple[bool, float, str]:

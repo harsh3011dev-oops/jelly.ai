@@ -37,7 +37,7 @@ def clean_url(url: str) -> str:
 
 
 def is_junk_url(url: str) -> bool:
-    """Filters out known spam registries, ad redirects, and translation loops."""
+    """Filters out known spam registries, ad redirects, photo galleries, and translation loops."""
     junk_indicators = [
         "translate.google",
         "zaubacorp.com",
@@ -45,6 +45,10 @@ def is_junk_url(url: str) -> bool:
         "sasasas.co.uk",
         "google.com/maps",
         "duckduckgo.com/go/",
+        "upi.com/news_photos/",
+        "/news_photos/",
+        "/photo-gallery/",
+        "/photos/",
         "login",
     ]
     lower = url.lower()
@@ -94,6 +98,77 @@ def strip_search_filler(query: str) -> str:
     return re.sub(r"\s+", " ", q) or (query or "").strip()
 
 
+def is_headline_news_query(query: str) -> bool:
+    """True only for general news/headlines roundups (NOT officeholder/entity lookups)."""
+    return bool(
+        re.search(
+            r"\b(latest\s+news|news\s+(?:in|today|about|updates?)|headlines?|breaking\s+news|current\s+affairs|today'?s?\s+news|trending)\b",
+            query or "",
+            re.IGNORECASE,
+        )
+    )
+
+
+def _score_search_hit(query: str, res: SearchResult) -> float:
+    """Fast title+snippet relevance ranker so parallel DDG.text + DDG.news merge puts the BEST hit first."""
+    q_low = (query or "").lower()
+    stop = {
+        "who", "what", "when", "where", "how", "why", "is", "was", "are", "were", "the", "a", "an",
+        "of", "in", "on", "at", "to", "for", "and", "or", "tell", "me", "about", "please", "can", "you",
+        "current", "new", "latest", "today", "todays", "now", "give", "find",
+    }
+    q_toks = [w for w in re.findall(r"[a-z0-9]{2,}", q_low) if w not in stop]
+    t_low = (res.title or "").lower()
+    s_low = (res.snippet or "").lower()
+    u_low = (res.url or "").lower()
+    # Skip photo-only titles
+    if re.match(r"^\s*photo\s*:", t_low):
+        return -100.0
+    score = 0.0
+    # Specific acronym expansions for sports/politics
+    exp = {"csk": "chennai super kings", "rcb": "royal challengers", "pm": "prime minister", "cm": "chief minister", "usa": "united states", "us": "united states"}
+    for tok in q_toks:
+        alts = [tok] + ([exp[tok]] if tok in exp else [])
+        if any(a in t_low for a in alts):
+            score += 12.0
+        elif any(a in s_low for a in alts):
+            score += 6.0
+        elif any(a in u_low for a in alts):
+            score += 3.0
+    # Strong role-phrase bonus/penalty so 'Prime Minister of Pakistan' beats 'Constitutional Court of Pakistan'
+    role_phrases = (
+        ("prime minister", ("prime minister", "pm ")),
+        ("president", ("president",)),
+        ("chief minister", ("chief minister",)),
+        ("head coach", ("head coach", "coach")),
+        ("coach", ("coach",)),
+        ("ceo", ("ceo", "chief executive")),
+        ("director", ("director", "directed by")),
+        ("directed", ("directed by", "director")),
+        ("price", ("price", "rate", "₹", "rs", "per gram")),
+        ("rate", ("rate", "price", "₹", "rs", "per gram")),
+        ("captain", ("captain", "skipper")),
+    )
+    for q_phrase, match_alts in role_phrases:
+        if q_phrase in q_low:
+            if any(a in t_low for a in match_alts):
+                score += 20.0
+            elif any(a in s_low for a in match_alts):
+                score += 14.0
+            else:
+                score -= 22.0
+            break
+    # Authority bonus (Wikipedia, major sports/news outlets)
+    if "en.wikipedia.org" in u_low and not is_fresh_or_news_query(query):
+        score += 18.0
+    elif any(k in u_low for k in ("en.wikipedia.org", "espncricinfo", "cricbuzz", "reuters", "apnews", "bbc.com", "ndtv", "livemint", "thehindu", "indianexpress", "hindustantimes", "sportingnews", "crictracker")):
+        score += 6.0
+    # Small recency boost for 2026 articles on current/new questions
+    if is_fresh_or_news_query(query) and ("2026" in s_low or "2026" in t_low or "2026" in u_low):
+        score += 5.0
+    return score
+
+
 class DuckDuckGoSearchProvider(SearchProvider):
     """Primary zero-key DuckDuckGo web search provider."""
 
@@ -128,7 +203,7 @@ class DuckDuckGoSearchProvider(SearchProvider):
                 break
 
     def search(self, query: str, limit: int = 5) -> List[SearchResult]:
-        from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+        from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 
         try:
             try:
@@ -136,41 +211,48 @@ class DuckDuckGoSearchProvider(SearchProvider):
             except ImportError:
                 from duckduckgo_search import DDGS
 
-            results: List[SearchResult] = []
             search_q = strip_search_filler(query)
-            is_news_query = is_fresh_or_news_query(query)
-            order = ("news", "text") if is_news_query else ("text", "news")
+            # For general headline roundups use news-only; for everything else (including PM/CEO/coach/price/director/bio)
+            # run BOTH DDG text and DDG news in parallel and merge-rank by true relevance + role match!
+            modes = ("news",) if is_headline_news_query(query) else ("text", "news")
 
             def _run_ddg_mode(mode_name: str, q_str: str) -> List[dict]:
                 with DDGS() as ddgs:
                     return list(
-                        ddgs.news(q_str, max_results=limit)
+                        ddgs.news(q_str, max_results=max(limit, 4))
                         if mode_name == "news"
-                        else ddgs.text(q_str, max_results=limit)
+                        else ddgs.text(q_str, max_results=max(limit, 4))
                     )
 
-            for idx, mode in enumerate(order):
-                if results:
-                    break
-                timed_out = False
-                executor = ThreadPoolExecutor(max_workers=1)
-                try:
-                    fut = executor.submit(_run_ddg_mode, mode, search_q)
-                    raw_items = fut.result(timeout=4.5)
-                except FuturesTimeoutError:
-                    timed_out = True
-                    logger.warning(f"DDG {mode} query timed out after 4.5s for '{search_q}'")
-                    raw_items = []
-                except Exception as e:
-                    logger.warning(f"DDG {mode} query error: {e}")
-                    raw_items = []
-                finally:
-                    executor.shutdown(wait=False, cancel_futures=True)
-                self._collect_items(raw_items, results, limit, self.provider_name)
-                if timed_out and not is_news_query:
-                    break
+            candidates: List[SearchResult] = []
+            seen_urls: Set[str] = set()
+            executor = ThreadPoolExecutor(max_workers=len(modes))
+            futs = {executor.submit(_run_ddg_mode, m, search_q): m for m in modes}
+            try:
+                for fut in as_completed(futs, timeout=4.2):
+                    mode = futs[fut]
+                    try:
+                        raw_items = fut.result(timeout=0.5)
+                    except Exception as e:
+                        logger.warning(f"DDG {mode} query error: {e}")
+                        raw_items = []
+                    batch: List[SearchResult] = []
+                    self._collect_items(raw_items, batch, max(limit, 4), self.provider_name)
+                    for item in batch:
+                        if item.url not in seen_urls:
+                            seen_urls.add(item.url)
+                            candidates.append(item)
+            except FuturesTimeoutError:
+                logger.warning(f"DDG parallel query timed out at 4.2s for '{search_q}' (kept {len(candidates)} hits)")
+            finally:
+                executor.shutdown(wait=False, cancel_futures=True)
 
-            return results
+            # Rank merged results by query/role relevance so 'Shehbaz Sharif' beats 'Lavrov video'
+            candidates.sort(key=lambda r: _score_search_hit(query, r), reverse=True)
+            selected = candidates[:limit]
+            for i, r in enumerate(selected, start=1):
+                r.source_index = i
+            return selected
 
         except Exception as e:
             logger.error(f"DuckDuckGo provider failed: {e}")
@@ -394,7 +476,7 @@ class WikipediaSearchProvider(SearchProvider):
     def search(self, query: str, limit: int = 5) -> List[SearchResult]:
         clean_q = self._clean_search_terms(query)
         headers = {
-            "User-Agent": "ProjectNOVA/1.0 (Educational RAG Assistant; linux-dgx-spark)"
+            "User-Agent": "PIET-Jelly-CampusAssistant/1.0 (https://www.piet.co.in; local-rag)"
         }
         search_url = (
             "https://en.wikipedia.org/w/api.php?action=query&list=search"

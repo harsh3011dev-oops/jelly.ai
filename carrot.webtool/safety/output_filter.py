@@ -171,35 +171,73 @@ class OutputSafetyFilter:
 
     @staticmethod
     def best_extractive_sentence(query: str, docs) -> Optional[str]:
-        """Fallback extractive answer from highest-relevance evidence doc with source/date attribution."""
+        """Fallback extractive answer from highest-relevance evidence doc with strict role/entity matching."""
         if not docs:
             return None
         stop = {
             "can", "you", "tell", "me", "give", "show", "latest", "recent", "news", "headlines",
             "about", "what", "who", "when", "where", "which", "how", "why", "the", "and", "for",
             "are", "was", "were", "with", "from", "this", "that", "today", "please", "update",
+            "current", "new", "many", "however", "meanwhile", "moreover",
         }
-        q_toks = {w.lower() for w in re.findall(r"[a-z0-9]+", query) if len(w) > 2 and w.lower() not in stop}
+        q_low = (query or "").lower()
+        q_toks = {w.lower() for w in re.findall(r"[a-z0-9]+", q_low) if len(w) > 2 and w.lower() not in stop}
+        role_requirements = (
+            ("prime minister", ("prime minister", "pm ")),
+            ("chief minister", ("chief minister",)),
+            ("president", ("president",)),
+            ("head coach", ("head coach", "coach")),
+            ("coach", ("coach",)),
+            ("ceo", ("ceo", "chief executive")),
+            ("directed", ("directed by", "director")),
+            ("director", ("director", "directed by")),
+            ("price", ("price", "rate", "₹", "rs", "per gram")),
+            ("rate", ("rate", "price", "₹", "rs", "per gram")),
+        )
+        req_alts = None
+        for phrase, alts in role_requirements:
+            if phrase in q_low:
+                req_alts = alts
+                break
+
         best = None
         best_sc = 0
         for d in docs:
             title_low = (d.title or "").lower().strip()
+            if re.match(r"^\s*photo\s*:", title_low):
+                continue
             title_words = {w for w in re.findall(r"[a-z0-9]+", title_low) if len(w) > 2}
             title_bonus = sum(2 for t in q_toks if re.search(rf"\b{re.escape(t)}\b", title_low))
-            for sent in re.split(r"(?<=[.!?])\s+|\n+", d.clean_text or ""):
+            for sent in re.split(r"(?<!\b[A-Z])(?<=[.!?])\s+|\n+", d.clean_text or ""):
                 st = re.sub(r"\s+", " ", sent).strip()
                 st_words = st.split()
                 if len(st) < 30 or len(st_words) < 6 or TITLE_NAV_BOILERPLATE_RE.match(st):
                     continue
                 low = st.lower()
+                # Skip mid-article commentary openers ('However, many argue...', 'Meanwhile,...')
+                if re.match(r"^(?:however|meanwhile|moreover|furthermore|in\s+addition|on\s+the\s+other\s+hand|additionally)\b", low):
+                    continue
                 # Skip title echoes or pure heading lines without sentence structure
                 body_words = {w for w in re.findall(r"[a-z0-9]+", low) if len(w) > 2}
                 if title_words and len(body_words - title_words) <= 1:
                     continue
                 sent_hits = sum(3 for t in q_toks if re.search(rf"\b{re.escape(t)}\b", low))
-                if sent_hits == 0:
+                role_hit = bool(req_alts and any(a in low for a in req_alts))
+                if req_alts and not role_hit:
                     continue
-                sc = sent_hits + title_bonus
+                if sent_hits == 0 and not role_hit:
+                    continue
+                distinct_hits = sum(1 for t in q_toks if re.search(rf"\b{re.escape(t)}\b", low))
+                if len(q_toks) >= 2 and distinct_hits == 0 and not role_hit:
+                    continue
+                person_bonus = 0
+                if q_low.startswith("who ") and req_alts:
+                    # Prefer naming the incumbent/person over abstract office definition ('is the head of government')
+                    if re.search(r"\b(incumbent|current(?:ly)?|serving|appointed|since\s+\d{4}|took\s+office|sworn\s+in|elected|replaced)\b", low):
+                        person_bonus += 10
+                    if re.search(r"\bis\s+the\s+head\s+of\s+(?:government|state)\b|\bis\s+the\s+highest[- ]ranking\b", low) and not re.search(r"\b(incumbent|current|serving|since)\b", low):
+                        person_bonus -= 12
+                sc = sent_hits + title_bonus + (12 if role_hit else 0) + person_bonus
                 if sc > best_sc:
                     best_sc = sc
                     best = f"{st.rstrip('.')} (Source: {d.title}, Date: {d.published_date or 'undated'})."
