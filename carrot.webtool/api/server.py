@@ -305,7 +305,9 @@ def create_app(
                 yield json.dumps({"event": "done", "route": "STT_EMPTY", "answer": ""}) + "\n"
                 return
 
-            if during_video and not media.detect_stop(transcript):
+            # Server-side protection: whenever ANY video or music is actively playing on Pi,
+            # ignore song lyrics / video dialogue / self-hearing and ONLY accept Stop/Pause.
+            if (during_video or media.is_playing()) and not media.detect_stop(transcript):
                 yield json.dumps({"event": "transcript", "text": transcript}) + "\n"
                 yield json.dumps({"event": "done", "route": "VIDEO_CONTINUE", "answer": ""}) + "\n"
                 return

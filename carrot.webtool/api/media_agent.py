@@ -38,8 +38,29 @@ MEDIA_STATUS_RE = re.compile(
 )
 
 MEDIA_CAPABILITY_RE = re.compile(
-    r"^\s*(?:can|could|do|will|would)\s+you\s+(?:play|stream|show|open)\s+(?:a\s+|any\s+|some\s+)?(?:music|songs?|videos?|movies?|clips?|youtube)\s*\??\s*$",
+    r"^\s*(?:can|could|do|will|would)\s+you\s+(?:play|stream|show|open|stop|pause)\s+(?:a\s+|any\s+|some\s+)?(?:music|songs?|videos?|movies?|clips?|youtube)\s*\??\s*$",
     re.IGNORECASE,
+)
+
+MEDIA_HELP_RE = re.compile(
+    r"\b(?:what\s+(?:are\s+)?(?:your\s+)?(?:media\s+)?commands|list\s+(?:all\s+)?commands|"
+    r"help\s+with\s+(?:music|video)|what\s+can\s+you\s+play|media\s+help|commands\s+list)\b",
+    re.IGNORECASE,
+)
+
+BARE_PLAY_RE = re.compile(
+    r"^\s*(?:please\s+)?play\s+(?!the\s+game|chess|cricket|football|with\s+me)(.+)$",
+    re.IGNORECASE,
+)
+
+MEDIA_COMMANDS_CATALOG = (
+    "Jelly's basic media commands:\n"
+    "- Play Video: 'play video <topic>', 'watch <topic>', 'show youtube <topic>', or paste a video URL.\n"
+    "- Play Music: 'play song <name>', 'play music <name>', 'play <song>', 'gana bajao'.\n"
+    "- Stop / Pause: 'stop', 'stop video', 'stop the video', 'stop music', 'pause', 'band karo', 'roko'.\n"
+    "- Now Playing: 'what is playing', 'which song is playing'.\n"
+    "- Help: 'what commands do you have', 'what can you play'.\n"
+    "During active video or music playback, Jelly ignores background lyrics/dialogue and only listens for Stop/Pause."
 )
 
 _MUSIC_STRIP_WORDS_RE = re.compile(
@@ -124,19 +145,32 @@ class MediaAgent:
         self._current_url: Optional[str] = None
         self._started_at: float = 0.0
 
+    def _alive_procs(self) -> bool:
+        procs = getattr(self.voice, "_active_video_procs", None)
+        if not procs:
+            return False
+        alive = False
+        for p in list(procs):
+            try:
+                if p.poll() is None:
+                    alive = True
+            except Exception:
+                pass
+        return alive
+
     def is_playing(self) -> bool:
         with self._lock:
-            has_procs = bool(getattr(self.voice, "_active_video_procs", None))
-            return has_procs or (self._current_type is not None)
+            return self._alive_procs()
 
     def current_status(self) -> Dict[str, Any]:
         with self._lock:
+            alive = self._alive_procs()
             return {
-                "playing": bool(getattr(self.voice, "_active_video_procs", None)),
+                "playing": alive,
                 "media_type": self._current_type,
                 "title": self._current_title,
                 "url": self._current_url,
-                "elapsed_sec": int(time.time() - self._started_at) if self._started_at else 0,
+                "elapsed_sec": int(time.time() - self._started_at) if (alive and self._started_at) else 0,
             }
 
     def set_now_playing(self, media_type: str, title: str, url: Optional[str] = None) -> None:
@@ -263,8 +297,16 @@ class MediaAgent:
             return MediaActionResult(
                 handled=True,
                 route="MEDIA_CAPABILITY",
-                answer="Yes! I can play music on the speaker and stream videos on my screen. Just say Jelly, play a song, or play a video.",
-                action={"type": "capability"},
+                answer="Yes! I can play music on the speaker and stream videos on my screen. Say Jelly, followed by play song, play video, pause, stop, or what is playing.",
+                action={"type": "capability", "commands": MEDIA_COMMANDS_CATALOG},
+            )
+
+        if MEDIA_HELP_RE.search(text):
+            return MediaActionResult(
+                handled=True,
+                route="MEDIA_HELP",
+                answer="You can say: play video with a topic, play song with a name, stop, pause, roko, or what is playing.",
+                action={"type": "help", "commands": MEDIA_COMMANDS_CATALOG},
             )
 
         if detect_media_status_intent(text):
@@ -291,6 +333,12 @@ class MediaAgent:
         is_vid, _, _ = detect_video_intent(text)
         if is_vid:
             return self._execute_video(text)
+
+        m_bare = BARE_PLAY_RE.match(text)
+        if m_bare:
+            bare_topic = re.sub(r"\s+", " ", m_bare.group(1)).strip(" ?.!:,")
+            if bare_topic and len(bare_topic) >= 2:
+                return self._execute_music(bare_topic, allow_music_playback=allow_music_playback)
 
         # Tier 2: paired local LLM interprets advanced / indirect media commands
         if llm_adapter is not None and _MEDIA_HINT_RE.search(text):
