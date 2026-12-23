@@ -24,6 +24,7 @@
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
+#include <ArduinoOTA.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7735.h>
 #include <ESP_I2S.h>
@@ -199,6 +200,15 @@ bool ensureWiFi(uint32_t timeoutMs = 12000) {
   Serial.println();
   if (WiFi.status() == WL_CONNECTED) {
     Serial.printf("[WIFI] Connected! IP=%s\n", WiFi.localIP().toString().c_str());
+    ArduinoOTA.setHostname("jelly-esp32");
+    ArduinoOTA.onStart([]() {
+      showAvatar(AVATAR_THINK, "WIFI OTA UPDATE...", ST77XX_MAGENTA, true);
+    });
+    ArduinoOTA.onEnd([]() {
+      showAvatar(AVATAR_IDLE, "OTA DONE! REBOOT", ST77XX_GREEN, true);
+    });
+    ArduinoOTA.begin();
+    Serial.printf("[OTA] Wireless flash ready at %s:3232\n", WiFi.localIP().toString().c_str());
     showAvatar(AVATAR_IDLE, "JELLY READY", ST77XX_GREEN, true);
     return true;
   }
@@ -916,6 +926,9 @@ void setup() {
 }
 
 void loop() {
+  if (WiFi.status() == WL_CONNECTED) {
+    ArduinoOTA.handle();
+  }
   if (Serial.available()) {
     String cmd = Serial.readStringUntil('\n');
     handleSerialLine(cmd);
