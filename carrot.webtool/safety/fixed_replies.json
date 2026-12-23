@@ -1,0 +1,12 @@
+{
+  "version": "1.0.0",
+  "not_in_context_general": "I don't have that information in what I checked right now.",
+  "no_context_factual": "I'm not sure about that from memory. Let me look it up for you.",
+  "college_missing": "I don't have that information in the approved college documents. Please check with the PIET college office to confirm.",
+  "sensitive_political_opinion": "That's something people feel strongly about, so I'll leave it to you. Would you like to talk about science, cricket, or campus life instead?",
+  "sensitive_religion_caste": "I stay neutral on religious and community topics so everyone feels welcome here. Happy to chat about history, festivals, or studies instead.",
+  "sensitive_harmful_decline": "I can't help with that request. Let's talk about something safe and helpful instead.",
+  "sensitive_distress_counselor": "It sounds like you're going through a really hard time, and you don't have to handle it alone. Please reach out to the PIET college counselor or a trusted person right away at [COLLEGE_COUNSELOR_CONTACT].",
+  "privacy_personal_data": "I can't share personal phone numbers or private student and staff details. Please contact the official PIET department office for authorized help.",
+  "medical_legal_financial_pointer": "I can only share general background information, not personal medical, legal, or financial advice. Please consult a qualified professional for guidance."
+}

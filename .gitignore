@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.py[cod]
+logs/
+*.log
+models/*.gguf
+data/college/*.db
+carrot.webtool/data/routing_dataset.jsonl
+carrot.webtool/data/web_qa_harvest.jsonl
+carrot.webtool/data/backups/
+data/*/backups/

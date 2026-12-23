@@ -1,0 +1,63 @@
+word,keep_as_english,notes
+Jelly,yes,Robot name
+PIET,yes,Institute acronym
+B.Tech,yes,Degree
+M.Tech,yes,Degree
+MCA,yes,Degree
+MBA,yes,Degree
+BBA,yes,Degree
+BCA,yes,Degree
+B.Pharm,yes,Degree
+CSE,yes,Department acronym
+AIML,yes,Department acronym
+AIDS,yes,Department acronym
+ECE,yes,Department acronym
+HOD,yes,Title acronym
+college,yes,Starter loanword
+exam,yes,Starter loanword
+class,yes,Starter loanword
+computer,yes,Starter loanword
+mobile,yes,Starter loanword
+lab,yes,Starter loanword
+hostel,yes,Starter loanword
+bus,yes,Starter loanword
+fees,yes,Starter loanword
+semester,yes,Starter loanword
+Dr. Anju Bhandari Gandhi,yes,Faculty name from directory
+Dr. Basant Kumar Verma,yes,Faculty name from directory
+Dr. Daisy Arora,yes,Faculty name from directory
+Dr. Deepak Prabhakar Bhagwat,yes,Faculty name from directory
+Dr. Dhirendra Singhal,yes,Faculty name from directory
+Dr. Dinesh Chander Verma,yes,Faculty name from directory
+Dr. Gurpreet Singh Bhamra,yes,Faculty name from directory
+Dr. Himanshu Jain,yes,Faculty name from directory
+Dr. Manju Sardana,yes,Faculty name from directory
+Dr. Manoj Arora,yes,Faculty name from directory
+Dr. Rohit Garg,yes,Faculty name from directory
+Dr. Sanjeev Kumar,yes,Faculty name from directory
+Dr. Shakti Arora,yes,Faculty name from directory
+Dr. Stuti Mehla,yes,Faculty name from directory
+Dr. Sudershan Dhamija,yes,Faculty name from directory
+Dr. Sunil Dhull,yes,Faculty name from directory
+Dr. Suresh Chand Gupta,yes,Faculty name from directory
+Dr. Vishal Dabra,yes,Faculty name from directory
+Prof. (Dr.) Devendra Prasad,yes,Faculty name from directory
+Prof. (Dr.) S. R. Pandey,yes,Faculty name from directory
+Prof. (Dr.) Suman Mann,yes,Faculty name from directory
+Prof. (Dr.) Vinay Khatri,yes,Faculty name from directory
+Applied Sciences and Humanities (ASH),yes,Department name from directory
+Business Studies (BBA),yes,Department name from directory
+CSE (AI & DS),yes,Department name from directory
+CSE (AI & ML),yes,Department name from directory
+CSE (Cyber Security),yes,Department name from directory
+Civil Engineering,yes,Department name from directory
+Computer Applications (MCA),yes,Department name from directory
+Department of Pharmacy,yes,Department name from directory
+Electronics & Communication Engineering (ECE),yes,Department name from directory
+Management Studies (MBA),yes,Department name from directory
+Mechanical Engineering,yes,Department name from directory
+Textile Engineering,yes,Department name from directory
+Sh. Rakesh Tayal,yes,PIET leadership
+Rakesh Tayal,yes,PIET leadership
+Sh. Shubham Tayal,yes,PIET leadership
+Shubham Tayal,yes,PIET leadership

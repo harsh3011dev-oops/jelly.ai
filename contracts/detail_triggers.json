@@ -1,0 +1,24 @@
+{
+  "version": "2.1.0",
+  "description": "English regex triggers switching from GENERAL (1-3 sentences, <=60w) to GENERAL_DETAIL (6-12 sentences, >=100w, plain spoken paragraphs). Negative patterns always win. Bare 'explain'/'describe' removed in v2.1.",
+  "negative_patterns": [
+    "\\b(one|1|two|2|three|3)\\s+(words?|lines?|sentences?|bullets?|points?|tips?|facts?)\\b",
+    "\\bin\\s+a\\s+(word|single\\s+word|sentence|line|nutshell)\\b",
+    "\\b(short\\s+answer|short\\s+summary|short\\s+list|briefly|in\\s+brief|tl;?dr|quick\\s+answer|short\\s+and\\s+sweet|keep\\s+it\\s+short|make\\s+it\\s+short)\\b",
+    "\\b(under|less\\s+than|at\\s+most|within|exact(?:ly)?|about|around)\\s+([1-9]|[1-7][0-9])\\s+words?\\b"
+  ],
+  "positive_patterns": [
+    "\\bin\\s+(full\\s+)?detail(s)?\\b",
+    "\\b(detailed|comprehensive|thorough|in-depth|indepth|exhaustive)\\b",
+    "\\belaborate(\\s+on)?\\b",
+    "\\bstep[\\s-]+by[\\s-]+step\\b",
+    "\\btell\\s+me\\s+everything\\b",
+    "\\b(long\\s+answer|detailed\\s+explanation|detailed\\s+answer|deep\\s+dive|full\\s+explanation|long\\s+explanation)\\b",
+    "\\bgive\\s+(me\\s+)?a\\s+(long|detailed|thorough|full)\\b",
+    "\\b(walk|take)\\s+me\\s+through\\b",
+    "\\bat\\s+least\\s+(?:[5-9]|[1-9]\\d+)\\s+sentences?\\b",
+    "\\b(?:in|about|around|roughly|at\\s+least)\\s+(?:8\\d|9\\d|[1-9]\\d{2,})\\s+words?\\b"
+  ],
+  "min_word_threshold": 80,
+  "min_sentence_threshold": 5
+}

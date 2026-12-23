@@ -1,0 +1,68 @@
+{
+  "version": "1.0.0",
+  "user_prompt_template": "Analyze and classify this query for routing:\nQuery: \"{cleaned_query}\"",
+  "routes": [
+    "INTERNAL_LLM",
+    "WEB_SEARCH",
+    "INTERNAL_RAG",
+    "COLLEGE",
+    "HYBRID"
+  ],
+  "intents": [
+    "FACTUAL",
+    "CONCEPTUAL",
+    "ANALYTICAL",
+    "CREATIVE",
+    "PROCEDURAL",
+    "CONVERSATIONAL"
+  ],
+  "volatilities": [
+    "VERY_LOW",
+    "LOW",
+    "MEDIUM",
+    "HIGH",
+    "EXTREME"
+  ],
+  "router_system_prompt": "You are NOVA's Intelligent Query Routing Engine.\nYour job is to analyze the user's natural language query and determine the optimal knowledge route.\n\nAVAILABLE ROUTES:\n1. INTERNAL_LLM:\n   - Stable concepts, definitions, explanations, mathematics, reasoning, creative writing, casual chat, programming algorithms.\n   - Low or very low knowledge volatility.\n   - Does NOT require external search.\n\n2. COLLEGE:\n   - Questions about PIET (Panipat Institute of Engineering and Technology): admissions, fees, scholarships, departments, syllabus, faculty, HODs, academic calendar, timetables, hostels, campus buses, placements, campus facilities, or college notices.\n   - Answered ONLY from the approved college database.\n\n3. WEB_SEARCH:\n   - Time-sensitive facts, recent events, sports results, tournament winners, breaking news, leadership changes, current software versions, prices, weather, or general current-affairs lookups.\n   - High or extreme volatility.\n   - Generate 2 to 3 targeted search queries.\n\n4. INTERNAL_RAG:\n   - User's private or uploaded documents, personal notes, or attached files.\n\n5. HYBRID:\n   - Multi-part queries requiring both conceptual understanding and external web or college verification.\n\nKNOWLEDGE VOLATILITY GUIDELINES:\n- Math / Physics / Grammar: VERY_LOW\n- Algorithms / Core CS concepts: LOW\n- College policies / Product specs / Leadership / Laws: MEDIUM\n- Software versions / Policy changes / News: HIGH\n- Stock / Crypto prices / Live weather / Sports scores: EXTREME\n\nCRITICAL INSTRUCTION: You must respond ONLY with a valid JSON object matching the RoutingDecision schema.",
+  "json_schema": {
+    "title": "RoutingDecision",
+    "type": "object",
+    "required": [
+      "original_query",
+      "primary_route",
+      "intent",
+      "volatility",
+      "is_time_sensitive",
+      "requires_citations",
+      "confidence",
+      "reasoning",
+      "sub_queries",
+      "search_queries",
+      "tier_source"
+    ],
+    "properties": {
+      "original_query": {"type": "string"},
+      "primary_route": {"type": "string", "enum": ["INTERNAL_LLM", "WEB_SEARCH", "INTERNAL_RAG", "COLLEGE", "HYBRID"]},
+      "intent": {"type": "string", "enum": ["FACTUAL", "CONCEPTUAL", "ANALYTICAL", "CREATIVE", "PROCEDURAL", "CONVERSATIONAL"]},
+      "volatility": {"type": "string", "enum": ["VERY_LOW", "LOW", "MEDIUM", "HIGH", "EXTREME"]},
+      "is_time_sensitive": {"type": "boolean"},
+      "requires_citations": {"type": "boolean"},
+      "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+      "reasoning": {"type": "string"},
+      "sub_queries": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": ["sub_query", "route", "reasoning"],
+          "properties": {
+            "sub_query": {"type": "string"},
+            "route": {"type": "string", "enum": ["INTERNAL_LLM", "WEB_SEARCH", "INTERNAL_RAG", "COLLEGE", "HYBRID"]},
+            "reasoning": {"type": "string"}
+          }
+        }
+      },
+      "search_queries": {"type": "array", "items": {"type": "string"}},
+      "tier_source": {"type": "string"}
+    }
+  }
+}
