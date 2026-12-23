@@ -35,12 +35,16 @@ cd ~/jelly_pi5_deploy && bash install_pi5.sh
   cd ~/jelly_pi5_deploy && bash start_jelly_cli.sh
   ```
 
-## 4. ESP32 Mic + Speaker + Tailscale Funnel Flow
+## 4. ESP32 Mic + Speaker + Video Display Flow
 - **Endpoints exposed over Tailscale Funnel (`https://<pi>.<tailnet>.ts.net`):**
   - `GET /health`
-  - `POST /v1/chat` (`{"session_id": "esp32-1", "message": "<english_text>"}`)
-  - `POST /v1/chat/stream` (SSE sentence events for low-latency TTS)
-- **ESP32 audio loop:** ESP32 I2S Mic -> Pi STT (`whisper.cpp` / `faster-whisper`) -> `POST /v1/chat` -> Pi TTS (`piper`) -> ESP32 I2S Speaker (`MAX98357A`).
+  - `POST /v1/chat` (`{"session_id": "esp32-1", "message": "<english_text>", "want_tts": true}`)
+  - `POST /v1/voice?sample_rate=16000&tts=1` (raw WAV / 16kHz s16le PCM body from INMP441 mic -> returns `transcript`, `answer`, `tts_pcm_url`, `video_frames_url`)
+  - `GET /v1/tts/{id}.pcm` (16kHz mono PCM for MAX98357A speaker)
+  - `GET /v1/video/frames?id=<vid>&w=160&h=128&fps=10` (binary `[uint32_le len][jpeg]` stream for ST7735 1.8" TFT)
+  - `POST /v1/chat/stream` (SSE sentence events)
+- **Pi Voice/Video setup (after `install_pi5.sh`):** run `bash install_voice_pi5.sh` once on Raspberry Pi 5.
+- **ESP32 Firmware:** [esp32_jelly/jelly_esp32_s3/jelly_esp32_s3.ino](esp32_jelly/jelly_esp32_s3/jelly_esp32_s3.ino) (OceanLabz ESP32-S3 N16R8 pinout).
 
 ## 5. Continuous Web Scrape Learning
 - Verified web scrapes save automatically into `carrot.webtool/data/news_database.db` (30-day TTL for durable facts, `NEWS_DB_MAX_MB=256`) and `data/india/india_kb.db`.

@@ -133,7 +133,11 @@ curl -s -X POST https://<your-pi-name>.<tailnet>.ts.net/v1/session/reset \
     "data_version": "..."
   }
   ```
-- **Voice Hardware Flow:** ESP32 I2S Mic -> Pi STT (`whisper.cpp` / `faster-whisper`) -> `POST /v1/chat` -> Pi TTS (`piper`) -> ESP32 I2S Speaker (`MAX98357A`).
+- **Voice Hardware Flow:** ESP32 INMP441 Mic (`POST /v1/voice`) -> Pi `faster-whisper` STT -> Jelly NOVA -> Pi `piper` TTS (`GET /v1/tts/{id}.pcm`) -> ESP32 `MAX98357A` Speaker + `1.8" ST7735` TFT (`GET /v1/video/frames`).
+- **Pi par voice/video support enable karne ke liye:**
+  ```bash
+  cd ~/jelly_pi5_deploy && git pull origin main && bash install_voice_pi5.sh
+  ```
 
 ---
 

@@ -1,0 +1,419 @@
+"""
+Jelly Voice (STT/TTS) & ESP32 Display Video Stream Helper
+=========================================================
+Optional lightweight voice + video-link pipeline for Raspberry Pi 5 (8 GB) & ESP32-S3:
+- Offline STT via faster-whisper (tiny.en int8, zero PyTorch)
+- Offline TTS via piper-tts (with espeak-ng fallback) -> 16 kHz 16-bit mono WAV / raw PCM
+- Video link resolution (direct MP4/WebM or yt-dlp) -> ffmpeg 160x128 MJPEG frame stream
+  formatted as `[uint32_le frame_len][jpeg_bytes]` for 1.8" ST7735 TFT playback.
+"""
+
+from __future__ import annotations
+
+import io
+import os
+import re
+import shutil
+import struct
+import subprocess
+import time
+import uuid
+import wave
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterator, Optional, Tuple
+from urllib.parse import urlparse
+
+
+URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+VIDEO_PLAY_RE = re.compile(
+    r"\b(?:play|watch|stream|open|show|run|chala(?:o|na| do)?)\b.*\b(?:video|youtube|clip|movie|reel)\b"
+    r"|\b(?:video|youtube)\b.*\b(?:play|watch|stream|open|show|run|chala(?:o|na| do)?)\b"
+    r"|\bopen\s+(?:this\s+|the\s+)?(?:link|url)\b",
+    re.IGNORECASE,
+)
+
+
+def is_safe_media_url(url: str) -> bool:
+    """Allow only http(s) URLs and block cloud metadata / empty hosts."""
+    try:
+        parsed = urlparse((url or "").strip())
+    except Exception:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    if not host or host == "169.254.169.254":
+        return False
+    return True
+
+
+def detect_video_intent(message: str) -> Tuple[bool, Optional[str], Optional[str]]:
+    """
+    Detect whether the user wants to open a link / play a video on the ESP32 screen.
+    Returns (is_video_request, direct_url, search_topic).
+    """
+    text = (message or "").strip()
+    if not text:
+        return False, None, None
+    m_url = URL_RE.search(text)
+    direct_url = m_url.group(0).rstrip(".,);!") if m_url else None
+    if not VIDEO_PLAY_RE.search(text):
+        return False, None, None
+    if direct_url and is_safe_media_url(direct_url):
+        return True, direct_url, None
+    cleaned = URL_RE.sub("", text)
+    cleaned = re.sub(
+        r"\b(?:please|can you|could you|jelly|open|this|the|link|url|and|play|watch|stream|show|me|a|video|youtube|of|on|about|for|karo|chala|do)\b",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    topic = re.sub(r"\s+", " ", cleaned).strip(" ?.!:,")
+    return True, None, (topic or None)
+
+
+def pcm16_to_wav(pcm_bytes: bytes, sample_rate: int = 16000, channels: int = 1) -> bytes:
+    """Wrap raw signed 16-bit little-endian PCM into a standard WAV container."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
+
+
+def ensure_wav_bytes(audio_bytes: bytes, sample_rate: int = 16000) -> bytes:
+    """Accept WAV or raw s16le PCM and return valid WAV bytes."""
+    if len(audio_bytes) >= 12 and audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE":
+        return audio_bytes
+    return pcm16_to_wav(audio_bytes, sample_rate=sample_rate, channels=1)
+
+
+def wav_to_pcm16(wav_bytes: bytes) -> bytes:
+    """Extract raw signed 16-bit PCM payload from WAV bytes."""
+    if len(wav_bytes) >= 12 and wav_bytes[:4] == b"RIFF":
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            return wf.readframes(wf.getnframes())
+    return wav_bytes
+
+
+def iter_mjpeg_to_esp32_frames(stdout_stream: Any) -> Iterator[bytes]:
+    """
+    Parse raw MJPEG byte stream (SOI 0xFFD8 .. EOI 0xFFD9) and yield
+    `[4-byte little-endian uint32 len][jpeg_bytes]` chunks followed by 0-length EOF.
+    """
+    buf = bytearray()
+    SOI = b"\xff\xd8"
+    EOI = b"\xff\xd9"
+    while True:
+        chunk = stdout_stream.read(8192)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        while True:
+            start = buf.find(SOI)
+            if start < 0:
+                if len(buf) > 1:
+                    del buf[:-1]
+                break
+            if start > 0:
+                del buf[:start]
+            end = buf.find(EOI, 2)
+            if end < 0:
+                break
+            frame = bytes(buf[: end + 2])
+            del buf[: end + 2]
+            yield struct.pack("<I", len(frame)) + frame
+    yield struct.pack("<I", 0)
+
+
+class VoiceVideoService:
+    """Coordinates optional STT, TTS, video-link resolution, and ESP32 frame streaming."""
+
+    def __init__(
+        self,
+        stt_fn: Optional[Callable[[bytes], str]] = None,
+        tts_fn: Optional[Callable[[str], bytes]] = None,
+        video_search_fn: Optional[Callable[[str], Optional[str]]] = None,
+        max_cached_items: int = 16,
+    ) -> None:
+        self._stt_fn = stt_fn
+        self._tts_fn = tts_fn
+        self._video_search_fn = video_search_fn
+        self._max_cached = max_cached_items
+        self._tts_cache: OrderedDict[str, bytes] = OrderedDict()
+        self._video_cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
+        self._whisper_model = None
+        self._piper_voice = None
+
+    def _put_lru(self, cache: OrderedDict, key: str, value: Any) -> None:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > self._max_cached:
+            cache.popitem(last=False)
+
+    # ── Video registration & lookup ────────────────────────────────────────
+    def register_video(self, source_url: str, title: str = "") -> str:
+        vid = uuid.uuid4().hex[:10]
+        self._put_lru(
+            self._video_cache,
+            vid,
+            {"url": source_url, "title": title, "created_at": time.time()},
+        )
+        return vid
+
+    def get_video(self, vid: str) -> Optional[Dict[str, Any]]:
+        return self._video_cache.get(vid)
+
+    def resolve_video_query(self, query: str) -> Tuple[bool, Optional[str], Optional[str], Optional[str]]:
+        """
+        If query asks to open a link / play video:
+        Returns (True, video_id, webpage_or_media_url, error_msg).
+        """
+        is_vid, direct_url, topic = detect_video_intent(query)
+        if not is_vid:
+            return False, None, None, None
+
+        target_url = direct_url
+        if not target_url and topic:
+            if self._video_search_fn is not None:
+                target_url = self._video_search_fn(topic)
+            else:
+                target_url = self._search_video_url(topic)
+
+        if not target_url or not is_safe_media_url(target_url):
+            return True, None, None, "I could not find a playable public video URL for that request."
+
+        vid = self.register_video(target_url, title=topic or direct_url or "")
+        return True, vid, target_url, None
+
+    def _search_video_url(self, topic: str) -> Optional[str]:
+        ytdlp = shutil.which("yt-dlp")
+        if not ytdlp:
+            return None
+        try:
+            proc = subprocess.run(
+                [ytdlp, "--no-playlist", "--print", "webpage_url", f"ytsearch1:{topic}"],
+                capture_output=True,
+                text=True,
+                timeout=12,
+                check=False,
+            )
+            for line in (proc.stdout or "").splitlines():
+                line = line.strip()
+                if is_safe_media_url(line):
+                    return line
+        except Exception:
+            return None
+        return None
+
+    def resolve_direct_media_url(self, webpage_or_media_url: str) -> Optional[str]:
+        path_lower = urlparse(webpage_or_media_url).path.lower()
+        if any(path_lower.endswith(ext) for ext in (".mp4", ".webm", ".mkv", ".mov", ".avi", ".m3u8")):
+            return webpage_or_media_url
+        ytdlp = shutil.which("yt-dlp")
+        if not ytdlp:
+            return webpage_or_media_url
+        try:
+            proc = subprocess.run(
+                [
+                    ytdlp,
+                    "--no-playlist",
+                    "-f",
+                    "best[height<=360][ext=mp4]/best[height<=360]/best",
+                    "-g",
+                    webpage_or_media_url,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            for line in (proc.stdout or "").splitlines():
+                line = line.strip()
+                if is_safe_media_url(line):
+                    return line
+        except Exception:
+            pass
+        return webpage_or_media_url
+
+    def stream_esp32_frames(
+        self,
+        source_url: str,
+        width: int = 160,
+        height: int = 128,
+        fps: int = 10,
+        max_seconds: int = 45,
+    ) -> Iterator[bytes]:
+        media_url = self.resolve_direct_media_url(source_url) or source_url
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg or not is_safe_media_url(media_url):
+            yield struct.pack("<I", 0)
+            return
+
+        w = max(64, min(320, int(width)))
+        h = max(64, min(240, int(height)))
+        r = max(2, min(20, int(fps)))
+        dur = max(3, min(120, int(max_seconds)))
+
+        cmd = [ffmpeg, "-loglevel", "error"]
+        if media_url.startswith(("http://", "https://")):
+            cmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2"]
+        cmd += [
+            "-i",
+            media_url,
+            "-t",
+            str(dur),
+            "-vf",
+            f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2",
+            "-r",
+            str(r),
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "-q:v",
+            "8",
+            "pipe:1",
+        ]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            assert proc.stdout is not None
+            yield from iter_mjpeg_to_esp32_frames(proc.stdout)
+        finally:
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+
+    def stream_esp32_video_audio(
+        self,
+        source_url: str,
+        sample_rate: int = 16000,
+        max_seconds: int = 45,
+    ) -> Iterator[bytes]:
+        media_url = self.resolve_direct_media_url(source_url) or source_url
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg or not is_safe_media_url(media_url):
+            return
+        sr = max(8000, min(24000, int(sample_rate)))
+        dur = max(3, min(120, int(max_seconds)))
+        cmd = [ffmpeg, "-loglevel", "error"]
+        if media_url.startswith(("http://", "https://")):
+            cmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2"]
+        cmd += ["-i", media_url, "-t", str(dur), "-vn", "-f", "s16le", "-ac", "1", "-ar", str(sr), "pipe:1"]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            assert proc.stdout is not None
+            while True:
+                chunk = proc.stdout.read(4096)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+
+    # ── STT ────────────────────────────────────────────────────────────────
+    def transcribe(self, audio_bytes: bytes, sample_rate: int = 16000) -> str:
+        wav_bytes = ensure_wav_bytes(audio_bytes, sample_rate=sample_rate)
+        if self._stt_fn is not None:
+            return (self._stt_fn(wav_bytes) or "").strip()
+
+        try:
+            from faster_whisper import WhisperModel
+        except ImportError as exc:
+            raise RuntimeError("STT unavailable: install faster-whisper (see requirements-voice.txt).") from exc
+
+        if self._whisper_model is None:
+            model_name = os.getenv("JELLY_STT_MODEL", "tiny.en")
+            self._whisper_model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=4)
+
+        segments, _ = self._whisper_model.transcribe(io.BytesIO(wav_bytes), beam_size=1, vad_filter=True)
+        return " ".join(seg.text.strip() for seg in segments if seg.text).strip()
+
+    # ── TTS ────────────────────────────────────────────────────────────────
+    def _find_piper_model(self) -> Optional[Path]:
+        env_path = os.getenv("JELLY_PIPER_MODEL", "").strip()
+        if env_path and Path(env_path).exists():
+            return Path(env_path)
+        search_dirs = [
+            Path.home() / ".local" / "share" / "piper_voices",
+            Path(__file__).resolve().parent.parent / "data" / "piper_voices",
+        ]
+        for d in search_dirs:
+            if d.is_dir():
+                models = sorted(d.glob("*.onnx"))
+                if models:
+                    return models[0]
+        return None
+
+    def synthesize_and_cache(self, text: str) -> Optional[str]:
+        clean = (text or "").strip()
+        if not clean:
+            return None
+        try:
+            wav_bytes = self.synthesize_wav(clean)
+        except Exception:
+            return None
+        if not wav_bytes:
+            return None
+        tts_id = uuid.uuid4().hex[:10]
+        self._put_lru(self._tts_cache, tts_id, wav_bytes)
+        return tts_id
+
+    def get_cached_tts_wav(self, tts_id: str) -> Optional[bytes]:
+        return self._tts_cache.get(tts_id)
+
+    def synthesize_wav(self, text: str) -> bytes:
+        if self._tts_fn is not None:
+            return ensure_wav_bytes(self._tts_fn(text))
+
+        # 1. Preferred: Piper offline neural TTS
+        model_path = self._find_piper_model()
+        if model_path is not None:
+            try:
+                from piper.voice import PiperVoice
+
+                if self._piper_voice is None:
+                    self._piper_voice = PiperVoice.load(str(model_path))
+                pcm_chunks: list[bytes] = []
+                sr = getattr(getattr(self._piper_voice, "config", None), "sample_rate", 22050)
+                if hasattr(self._piper_voice, "synthesize_stream_raw"):
+                    for c in self._piper_voice.synthesize_stream_raw(text):
+                        pcm_chunks.append(c)
+                else:
+                    for c in self._piper_voice.synthesize(text):
+                        pcm_chunks.append(getattr(c, "audio_int16_bytes", b"") or bytes(c))
+                raw_wav = pcm16_to_wav(b"".join(pcm_chunks), sample_rate=sr, channels=1)
+                return self._resample_wav_16k(raw_wav)
+            except Exception:
+                pass
+
+        # 2. Fallback: espeak-ng -> 16 kHz mono WAV via ffmpeg
+        espeak = shutil.which("espeak-ng") or shutil.which("espeak")
+        if espeak:
+            proc = subprocess.run([espeak, "-s", "155", "--stdout", text], capture_output=True, timeout=15, check=False)
+            if proc.returncode == 0 and proc.stdout:
+                return self._resample_wav_16k(proc.stdout)
+
+        raise RuntimeError("No TTS voice available (place Piper .onnx in ~/.local/share/piper_voices/ or install espeak-ng).")
+
+    def _resample_wav_16k(self, wav_bytes: bytes) -> bytes:
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            return wav_bytes
+        proc = subprocess.run(
+            [ffmpeg, "-loglevel", "error", "-i", "pipe:0", "-f", "wav", "-ac", "1", "-ar", "16000", "-acodec", "pcm_s16le", "pipe:1"],
+            input=wav_bytes,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        return proc.stdout if (proc.returncode == 0 and proc.stdout) else wav_bytes

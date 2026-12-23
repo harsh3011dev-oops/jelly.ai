@@ -1,0 +1,6 @@
+# Optional Raspberry Pi 5 / Spark dependencies for ESP32 Voice (STT/TTS) & YouTube video links
+# All packages ship pure CPU aarch64 wheels (zero PyTorch)
+faster-whisper>=1.1.0
+piper-tts>=1.2.0
+yt-dlp>=2024.12.0
+python-multipart>=0.0.9

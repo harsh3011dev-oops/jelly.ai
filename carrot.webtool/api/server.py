@@ -16,14 +16,15 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI
-from fastapi.responses import StreamingResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from api.voice_video import VoiceVideoService, is_safe_media_url, wav_to_pcm16
 from config import settings
 from main import NovaOrchestrator
 from safety import SentenceStreamFilter
@@ -32,6 +33,7 @@ from safety import SentenceStreamFilter
 class ChatRequest(BaseModel):
     session_id: str = Field(default="default")
     message: str
+    want_tts: bool = Field(default=False)
 
 
 class ChatResponse(BaseModel):
@@ -43,6 +45,16 @@ class ChatResponse(BaseModel):
     truth_state: str = "VERIFIED"
     model_version: str = settings.MODEL_VERSION
     data_version: str = settings.DATA_VERSION
+    action: Optional[Dict[str, Any]] = None
+    video_id: Optional[str] = None
+    video_frames_url: Optional[str] = None
+    video_audio_url: Optional[str] = None
+    tts_audio_url: Optional[str] = None
+    tts_pcm_url: Optional[str] = None
+
+
+class VoiceChatResponse(ChatResponse):
+    transcript: str = ""
 
 
 class ResetRequest(BaseModel):
@@ -73,14 +85,83 @@ def _get_db_chunk_count(db_path: Path) -> int:
         return 0
 
 
-def create_app(orchestrator: Optional[NovaOrchestrator] = None) -> FastAPI:
+def create_app(
+    orchestrator: Optional[NovaOrchestrator] = None,
+    voice_service: Optional[VoiceVideoService] = None,
+) -> FastAPI:
     app = FastAPI(title="Jelly - PIET Robot NOVA API", version="1.0.0")
     app.state.orchestrator = orchestrator
+    app.state.voice_service = voice_service or VoiceVideoService()
 
     def get_orch() -> NovaOrchestrator:
         if app.state.orchestrator is None:
             app.state.orchestrator = NovaOrchestrator()
         return app.state.orchestrator
+
+    def get_voice() -> VoiceVideoService:
+        return app.state.voice_service
+
+    def _run_chat_turn(message: str, want_tts: bool = False) -> ChatResponse:
+        orch = get_orch()
+        vv = get_voice()
+        t0 = time.time()
+
+        is_vid, vid, target_url, err_msg = vv.resolve_video_query(message)
+        if is_vid:
+            latency_ms = int((time.time() - t0) * 1000)
+            if vid and target_url:
+                frames_url = f"/v1/video/frames?id={vid}"
+                audio_url = f"/v1/video/audio?id={vid}"
+                answer = f"Playing video on Jelly display from {target_url}."
+                tts_id = vv.synthesize_and_cache(answer) if want_tts else None
+                return ChatResponse(
+                    answer=answer,
+                    route="VIDEO_LINK",
+                    sources=[{"title": "Video Link", "url": target_url}],
+                    blocked=False,
+                    latency_ms=latency_ms,
+                    truth_state="VERIFIED",
+                    action={
+                        "type": "play_video",
+                        "url": target_url,
+                        "video_id": vid,
+                        "frames_url": frames_url,
+                        "audio_url": audio_url,
+                    },
+                    video_id=vid,
+                    video_frames_url=frames_url,
+                    video_audio_url=audio_url,
+                    tts_audio_url=f"/v1/tts/{tts_id}.wav" if tts_id else None,
+                    tts_pcm_url=f"/v1/tts/{tts_id}.pcm" if tts_id else None,
+                )
+            answer = err_msg or "I could not open that video link."
+            tts_id = vv.synthesize_and_cache(answer) if want_tts else None
+            return ChatResponse(
+                answer=answer,
+                route="VIDEO_LINK",
+                sources=[],
+                blocked=False,
+                latency_ms=latency_ms,
+                truth_state="ABSTAIN",
+                tts_audio_url=f"/v1/tts/{tts_id}.wav" if tts_id else None,
+                tts_pcm_url=f"/v1/tts/{tts_id}.pcm" if tts_id else None,
+            )
+
+        verified = orch.process_query(message)
+        meta = getattr(orch, "last_meta", {}) or {}
+        latency_ms = meta.get("latency_ms") or int((time.time() - t0) * 1000)
+        answer = verified.final_text if verified else ""
+        tts_id = vv.synthesize_and_cache(answer) if want_tts else None
+        return ChatResponse(
+            answer=answer,
+            route=str(meta.get("route") or "UNKNOWN"),
+            sources=meta.get("sources") or [],
+            blocked=bool(meta.get("blocked", False)),
+            latency_ms=latency_ms,
+            truth_state=verified.response_state.value if verified else "ABSTAIN",
+            tts_audio_url=f"/v1/tts/{tts_id}.wav" if tts_id else None,
+            tts_pcm_url=f"/v1/tts/{tts_id}.pcm" if tts_id else None,
+        )
 
     @app.get("/health")
     def health() -> Dict[str, Any]:
@@ -103,18 +184,94 @@ def create_app(orchestrator: Optional[NovaOrchestrator] = None) -> FastAPI:
 
     @app.post("/v1/chat", response_model=ChatResponse)
     def chat(req: ChatRequest) -> ChatResponse:
-        orch = get_orch()
-        t0 = time.time()
-        verified = orch.process_query(req.message)
-        meta = getattr(orch, "last_meta", {}) or {}
-        latency_ms = meta.get("latency_ms") or int((time.time() - t0) * 1000)
-        return ChatResponse(
-            answer=verified.final_text if verified else "",
-            route=str(meta.get("route") or "UNKNOWN"),
-            sources=meta.get("sources") or [],
-            blocked=bool(meta.get("blocked", False)),
-            latency_ms=latency_ms,
-            truth_state=verified.response_state.value if verified else "ABSTAIN",
+        return _run_chat_turn(req.message, want_tts=req.want_tts)
+
+    @app.post("/v1/voice", response_model=VoiceChatResponse)
+    async def voice_chat(
+        request: Request,
+        sample_rate: int = Query(default=16000, ge=8000, le=48000),
+        tts: bool = Query(default=True),
+    ) -> VoiceChatResponse:
+        """Accept raw WAV or s16le PCM bytes from ESP32 mic, run STT -> Jelly -> TTS."""
+        vv = get_voice()
+        raw_body = await request.body()
+        if not raw_body:
+            raise HTTPException(status_code=400, detail="Empty audio payload")
+
+        try:
+            transcript = vv.transcribe(raw_body, sample_rate=sample_rate)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=501, detail=str(exc)) from exc
+
+        if not transcript:
+            return VoiceChatResponse(
+                transcript="",
+                answer="I didn't catch that. Could you say it again?",
+                route="STT_EMPTY",
+                truth_state="ABSTAIN",
+            )
+
+        res = _run_chat_turn(transcript, want_tts=tts)
+        return VoiceChatResponse(transcript=transcript, **res.model_dump())
+
+    @app.get("/v1/tts/{tts_id}.wav")
+    def get_tts_wav(tts_id: str) -> Response:
+        wav_bytes = get_voice().get_cached_tts_wav(tts_id)
+        if not wav_bytes:
+            raise HTTPException(status_code=404, detail="TTS clip not found or expired")
+        return Response(content=wav_bytes, media_type="audio/wav")
+
+    @app.get("/v1/tts/{tts_id}.pcm")
+    def get_tts_pcm(tts_id: str) -> Response:
+        wav_bytes = get_voice().get_cached_tts_wav(tts_id)
+        if not wav_bytes:
+            raise HTTPException(status_code=404, detail="TTS clip not found or expired")
+        return Response(content=wav_to_pcm16(wav_bytes), media_type="application/octet-stream")
+
+    @app.get("/v1/video/frames")
+    def stream_video_frames(
+        id: Optional[str] = Query(default=None),
+        url: Optional[str] = Query(default=None),
+        w: int = Query(default=160, ge=64, le=320),
+        h: int = Query(default=128, ge=64, le=240),
+        fps: int = Query(default=10, ge=2, le=20),
+        max_seconds: int = Query(default=45, ge=3, le=120),
+    ):
+        vv = get_voice()
+        target_url = None
+        if id:
+            entry = vv.get_video(id)
+            if entry:
+                target_url = entry.get("url")
+        elif url and is_safe_media_url(url):
+            target_url = url
+        if not target_url:
+            raise HTTPException(status_code=404, detail="Video URL or id not found")
+        return StreamingResponse(
+            vv.stream_esp32_frames(target_url, width=w, height=h, fps=fps, max_seconds=max_seconds),
+            media_type="application/octet-stream",
+        )
+
+    @app.get("/v1/video/audio")
+    def stream_video_audio(
+        id: Optional[str] = Query(default=None),
+        url: Optional[str] = Query(default=None),
+        sample_rate: int = Query(default=16000, ge=8000, le=24000),
+        max_seconds: int = Query(default=45, ge=3, le=120),
+    ):
+        vv = get_voice()
+        target_url = None
+        if id:
+            entry = vv.get_video(id)
+            if entry:
+                target_url = entry.get("url")
+        elif url and is_safe_media_url(url):
+            target_url = url
+        if not target_url:
+            raise HTTPException(status_code=404, detail="Video URL or id not found")
+        return StreamingResponse(
+            vv.stream_esp32_video_audio(target_url, sample_rate=sample_rate, max_seconds=max_seconds),
+            media_type="application/octet-stream",
         )
 
     @app.post("/v1/chat/stream")
