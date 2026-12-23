@@ -32,5 +32,7 @@ cd "${ROOT_DIR}/carrot.webtool"
 export LLM_BACKEND=llama_cpp
 export LLM_BASE_URL="http://127.0.0.1:${PORT_LLM}/v1"
 export TRANSLATION_LAYER_ENABLED=false
-echo "Starting Jelly NOVA API on http://0.0.0.0:${PORT_API} (ESP32 endpoint: POST /v1/chat & /v1/chat/stream)..."
+export JELLY_STRICT_WAKE_WORD="${JELLY_STRICT_WAKE_WORD:-true}"
+export JELLY_WAKE_WINDOW_SEC="${JELLY_WAKE_WINDOW_SEC:-20}"
+echo "Starting Jelly NOVA API on http://0.0.0.0:${PORT_API} (Wake word: ${JELLY_STRICT_WAKE_WORD}, window: ${JELLY_WAKE_WINDOW_SEC}s)..."
 exec uvicorn api.server:app --host 0.0.0.0 --port "${PORT_API}"

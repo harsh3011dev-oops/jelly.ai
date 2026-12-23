@@ -801,14 +801,14 @@ String postVoiceBufferAndRespond(size_t recordedBytes, bool duringVideo) {
             playLipString(lips, fps);
             lastActivity = millis(); // lip-sync playback can exceed several seconds
           } else if (ev == "ready") {
-            String rt = doc["text"] | "ASK NEXT QUESTION";
-            Serial.println("[JELLY]: Please ask your next question.");
+            String rt = doc["text"] | "SAY JELLY";
+            Serial.printf("[JELLY]: %s\n", rt.c_str());
             showAvatar(AVATAR_IDLE, rt, ST77XX_GREEN, true);
           } else if (ev == "video") {
             videoFramesUrl = doc["frames_url"] | "";
           } else if (ev == "done") {
             doneRoute = doc["route"] | "";
-            if (doneRoute != "STT_EMPTY") {
+            if (doneRoute != "STT_EMPTY" && doneRoute != "WAKE_IGNORED" && doneRoute != "VIDEO_CONTINUE") {
               Serial.printf("[JELLY DONE (%s)]\n", doneRoute.c_str());
             }
             sawDone = true;
@@ -821,13 +821,17 @@ String postVoiceBufferAndRespond(size_t recordedBytes, bool duringVideo) {
       plainClient.stop();
       if (videoFramesUrl.length() > 0) {
         playVideoFromUrl(videoFramesUrl);
-        resetMicAndReady("ASK NEXT QUESTION");
+        resetMicAndReady("SAY JELLY");
+      } else if (doneRoute == "VIDEO_CONTINUE") {
+        // Silent pass-through during video playback
+      } else if (doneRoute == "WAKE_IGNORED") {
+        resetMicAndReady("SAY JELLY");
+      } else if (doneRoute == "WAKE_ACK") {
+        resetMicAndReady("LISTENING...");
       } else if (doneRoute == "STT_EMPTY") {
-        showAvatar(AVATAR_IDLE, "SPEAK CLEARLY", ST77XX_YELLOW, true);
-        delay(650);
-        resetMicAndReady("READY (SPEAK)");
+        resetMicAndReady("SAY JELLY");
       } else {
-        resetMicAndReady("ASK NEXT QUESTION");
+        resetMicAndReady("SAY JELLY");
       }
       return doneRoute;
     }

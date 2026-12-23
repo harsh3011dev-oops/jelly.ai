@@ -46,20 +46,34 @@ VIDEO_STOP_RE = re.compile(
 )
 
 
-WAKE_WORD_RE = re.compile(
+WAKE_PREFIX_RE = re.compile(
     r"^\s*(?:hey\s+|hi\s+|hello\s+|ok(?:ay)?\s+|yo\s+)*"
-    r"(?:jelly|jely|jellie|gelly|geli|shelly|kelly)"
-    r"(?:\s+(?:please|hello|hi|listen|wake\s+up))?\s*[.!?]*\s*$",
+    r"(?:jelly|jely|jellie|gelly|geli|shelly|kelly)\b[\s,.:;!?-]*",
     re.IGNORECASE,
 )
 
 
-def detect_wake_intent(message: str) -> bool:
-    """Return True when the user calls only the wake word ('Jelly' / 'Hey Jelly')."""
+def extract_wake_command(message: str) -> Tuple[bool, str]:
+    """
+    Detect if utterance starts with the wake word ('Jelly' / 'Hey Jelly').
+    Returns (has_wake, remainder_query).
+    """
     text = (message or "").strip()
     if not text:
-        return False
-    return bool(WAKE_WORD_RE.search(text))
+        return False, ""
+    m = WAKE_PREFIX_RE.match(text)
+    if not m:
+        return False, text
+    rem = text[m.end() :].strip(" ,.:;!?-")
+    if re.fullmatch(r"(?:please|hello|hi|listen|wake\s+up)", rem, re.IGNORECASE):
+        rem = ""
+    return True, rem
+
+
+def detect_wake_intent(message: str) -> bool:
+    """Return True when the user calls only the wake word ('Jelly' / 'Hey Jelly')."""
+    has_wake, rem = extract_wake_command(message)
+    return has_wake and rem == ""
 
 
 def detect_video_stop_intent(message: str) -> bool:
@@ -180,9 +194,11 @@ def split_ready_tts_chunks(buf: str, min_sentence_chars: int = 18, clause_flush_
     return ready, rem
 
 
-NEXT_QUESTION_PROMPT = "Please ask your next question."
-WAKE_PROMPT = "Yes, what should I do?"
-VIDEO_STOPPED_PROMPT = "Video stopped. What should I do next?"
+NEXT_QUESTION_PROMPT = "Say Jelly whenever you need me."
+WAKE_PROMPT = "Yes, how can I help?"
+VIDEO_STOPPED_PROMPT = "Video stopped. Say Jelly whenever you need me."
+MUSIC_STOPPED_PROMPT = "Music stopped. Say Jelly whenever you need me."
+GENERIC_ERROR_PROMPT = "Sorry, something went wrong. Please try again."
 
 _STT_NOISE_PHRASES = {
     "you", "yeah", "yes", "no", "ok", "okay", "oh", "uh", "um", "hmm", "hm",
