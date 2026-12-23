@@ -1,11 +1,11 @@
 /*
  * Jelly AI - OceanLabz ESP32-S3 AI Starter Kit Firmware (Animated Avatar Edition)
  * -------------------------------------------------------------------------------
- * Hardware (Standard OceanLabz ESP32-S3 Camera + Voice + 1.8" TFT Kit):
+ * Hardware (OceanLabz ESP32-S3 AI Expansion Board + Camera + 1.8" ST7735 TFT):
  *   - INMP441 I2S Mic     : SCK=GPIO 2, WS=GPIO 1, SD=GPIO 42 (L/R -> GND)
- *   - MAX98357A I2S Amp   : BCLK=GPIO 40, LRC=GPIO 41, DIN=GPIO 39 (VIN -> 5V)
- *   - 1.8" ST7735 TFT SPI : BL=GPIO 38, SCK=GPIO 19, MOSI=GPIO 20,
- *                           DC=GPIO 47, CS=GPIO 45, RST=GPIO 21
+ *   - MAX98357A I2S Amp   : BCLK=GPIO 14, LRC=GPIO 46, DIN=GPIO 41 (VIN -> 5V)
+ *   - 1.8" ST7735 TFT SPI : BL=GPIO 19, SCK=GPIO 45, MOSI=GPIO 21,
+ *                           DC=GPIO 47, CS=GPIO 3, RST=GPIO 20
  *   - Push-to-Talk Button : BOOT button (GPIO 0, active LOW)
  *
  * Features:
@@ -41,16 +41,16 @@
 #define MIC_WS    1
 #define MIC_SD   42
 
-#define SPK_BCLK 40
-#define SPK_LRC  41
-#define SPK_DIN  39
+#define SPK_BCLK 14
+#define SPK_LRC  46
+#define SPK_DIN  41
 
-#define TFT_BL   38
-#define TFT_SCK  19
-#define TFT_MOSI 20
+#define TFT_BL   19
+#define TFT_SCK  45
+#define TFT_MOSI 21
 #define TFT_DC   47
-#define TFT_CS   45
-#define TFT_RST  21
+#define TFT_CS    3
+#define TFT_RST  20
 
 #define BTN_PTT   0
 
@@ -526,6 +526,7 @@ void setup() {
 
   tftSPI.begin(TFT_SCK, -1, TFT_MOSI, TFT_CS);
   tft.initR(INITR_BLACKTAB);
+  tft.setSPISpeed(27000000);
   tft.setRotation(0); // Portrait 128x160 for Jelly avatar
   tft.fillScreen(ST77XX_BLACK);
   TJpgDec.setJpgScale(1);
