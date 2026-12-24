@@ -24,6 +24,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from api.music_plugin import MusicPlugin, detect_music_intent, detect_music_stop_intent
 from api.voice_video import (
     NEXT_QUESTION_PROMPT,
     VoiceVideoService,
@@ -97,12 +98,14 @@ def _get_db_chunk_count(db_path: Path) -> int:
 def create_app(
     orchestrator: Optional[NovaOrchestrator] = None,
     voice_service: Optional[VoiceVideoService] = None,
+    music_plugin: Optional[MusicPlugin] = None,
 ) -> FastAPI:
     import threading as _threading
 
     app = FastAPI(title="Jelly - PIET Robot NOVA API", version="1.0.0")
     app.state.orchestrator = orchestrator
     app.state.voice_service = voice_service or VoiceVideoService()
+    app.state.music_plugin = music_plugin or MusicPlugin()
     app.state.orch_lock = _threading.Lock()
 
     def get_orch() -> NovaOrchestrator:
@@ -113,10 +116,65 @@ def create_app(
     def get_voice() -> VoiceVideoService:
         return app.state.voice_service
 
+    def get_music() -> MusicPlugin:
+        return app.state.music_plugin
+
     def _run_chat_turn(message: str, want_tts: bool = False) -> ChatResponse:
         orch = get_orch()
         vv = get_voice()
+        mp = get_music()
         t0 = time.time()
+
+        if detect_music_stop_intent(message):
+            stopped = mp.stop()
+            answer = f"Music stopped. {NEXT_QUESTION_PROMPT}"
+            tts_id = vv.synthesize_and_cache(answer) if want_tts else None
+            return ChatResponse(
+                answer=answer,
+                route="MUSIC_STOP",
+                sources=[],
+                blocked=False,
+                latency_ms=int((time.time() - t0) * 1000),
+                truth_state="VERIFIED",
+                action={"type": "stop_music", "processes_stopped": stopped},
+                tts_audio_url=f"/v1/tts/{tts_id}.wav" if tts_id else None,
+                tts_pcm_url=f"/v1/tts/{tts_id}.pcm" if tts_id else None,
+                tts_pi_play_url=f"/v1/tts/{tts_id}/play_pi" if tts_id else None,
+            )
+
+        is_music, music_topic = detect_music_intent(message)
+        if is_music and music_topic:
+            track = mp.resolve_track(music_topic)
+            latency_ms = int((time.time() - t0) * 1000)
+            if track:
+                started = mp.start_playback(track)
+                answer = f"Playing {track['title']}."
+                tts_id = vv.synthesize_and_cache(answer) if want_tts else None
+                return ChatResponse(
+                    answer=answer,
+                    route="MUSIC_PLAY",
+                    sources=[],
+                    blocked=False,
+                    latency_ms=latency_ms,
+                    truth_state="VERIFIED",
+                    action={"type": "play_music", "title": track["title"], "source": track.get("source"), "playing_on_pi": started},
+                    tts_audio_url=f"/v1/tts/{tts_id}.wav" if tts_id else None,
+                    tts_pcm_url=f"/v1/tts/{tts_id}.pcm" if tts_id else None,
+                    tts_pi_play_url=f"/v1/tts/{tts_id}/play_pi" if tts_id else None,
+                )
+            answer = "I could not find that song right now."
+            tts_id = vv.synthesize_and_cache(answer) if want_tts else None
+            return ChatResponse(
+                answer=answer,
+                route="MUSIC_NOT_FOUND",
+                sources=[],
+                blocked=False,
+                latency_ms=latency_ms,
+                truth_state="ABSTAIN",
+                tts_audio_url=f"/v1/tts/{tts_id}.wav" if tts_id else None,
+                tts_pcm_url=f"/v1/tts/{tts_id}.pcm" if tts_id else None,
+                tts_pi_play_url=f"/v1/tts/{tts_id}/play_pi" if tts_id else None,
+            )
 
         is_vid, vid, target_url, err_msg = vv.resolve_video_query(message)
         if is_vid:
@@ -269,8 +327,48 @@ def create_app(
 
             yield json.dumps({"event": "transcript", "text": transcript}) + "\n"
 
+            mp = get_music()
+            if detect_music_stop_intent(transcript):
+                mp.stop()
+                stop_msg = f"Music stopped. {NEXT_QUESTION_PROMPT}"
+                sq_ms: queue.Queue = queue.Queue()
+                sq_ms.put(stop_msg)
+                sq_ms.put(None)
+                for ev in vv.stream_sentences_pi_audio(sq_ms, fps=fps):
+                    yield json.dumps(ev) + "\n"
+                yield json.dumps({"event": "ready", "text": "ASK NEXT QUESTION"}) + "\n"
+                yield json.dumps({"event": "done", "route": "MUSIC_STOP", "answer": stop_msg}) + "\n"
+                return
+
+            is_music, music_topic = detect_music_intent(transcript)
+            if is_music and music_topic:
+                mp.stop()
+                track = mp.resolve_track(music_topic)
+                if not track:
+                    ans_nf = "I could not find that song right now."
+                    sq_nf: queue.Queue = queue.Queue()
+                    sq_nf.put(ans_nf)
+                    sq_nf.put(None)
+                    for ev in vv.stream_sentences_pi_audio(sq_nf, fps=fps):
+                        yield json.dumps(ev) + "\n"
+                    yield json.dumps({"event": "ready", "text": "ASK NEXT QUESTION"}) + "\n"
+                    yield json.dumps({"event": "done", "route": "MUSIC_NOT_FOUND", "answer": ans_nf}) + "\n"
+                    return
+                ans_m = f"Playing {track['title']}."
+                sq_m: queue.Queue = queue.Queue()
+                sq_m.put(ans_m)
+                sq_m.put(None)
+                # Speak title FIRST so Bluetooth speaker never clashes with music playback
+                for ev in vv.stream_sentences_pi_audio(sq_m, fps=fps):
+                    yield json.dumps(ev) + "\n"
+                started = mp.start_playback(track)
+                yield json.dumps({"event": "music", "title": track["title"], "playing_on_pi": started}) + "\n"
+                yield json.dumps({"event": "done", "route": "MUSIC_PLAY", "answer": ans_m}) + "\n"
+                return
+
             is_vid, vid, target_url, err_msg = vv.resolve_video_query(transcript)
             if is_vid:
+                mp.stop()
                 sq_vid: queue.Queue = queue.Queue()
                 ans_vid = (
                     f"Playing video on Jelly display from {target_url}."
@@ -412,6 +510,15 @@ def create_app(
         if not wav_bytes:
             raise HTTPException(status_code=404, detail="TTS clip not found or expired")
         return Response(content=wav_to_pcm16(wav_bytes), media_type="application/octet-stream")
+
+    @app.get("/v1/music/status")
+    def music_status() -> Dict[str, Any]:
+        return get_music().status()
+
+    @app.post("/v1/music/stop")
+    def music_stop() -> Dict[str, Any]:
+        stopped = get_music().stop()
+        return {"status": "stopped", "processes_stopped": stopped}
 
     @app.get("/v1/tts/next_question/play_pi")
     def play_next_question_prompt(fps: int = Query(default=12, ge=4, le=20)) -> Dict[str, Any]:
