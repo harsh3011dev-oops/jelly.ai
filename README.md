@@ -4,11 +4,11 @@
 
 ---
 
-## Hardware & Live Demo
+## Hardware & Live Demos
 
-| ESP32-S3 Avatar Client (`READY (SPEAK)`) | Live Demo Preview (`41.7s` full video) |
-| :---: | :---: |
-| <img src="assets/jelly_esp32_ready.jpg" alt="Jelly ESP32-S3 Ready" width="420" /> | <a href="assets/jelly_demo_1.mp4"><img src="assets/jelly_demo_1_preview.gif" alt="Jelly Live Demo GIF" width="240" /></a><br/>**[▶ Watch full demo video (MP4, 41.7s)](assets/jelly_demo_1.mp4)** |
+| ESP32-S3 Avatar Client (`READY (SPEAK)`) | Demo 1 (`41.7s`) | Demo 2 (`60.7s`) |
+| :---: | :---: | :---: |
+| <img src="assets/jelly_esp32_ready.jpg" alt="Jelly ESP32-S3 Ready" width="320" /> | <a href="assets/jelly_demo_1.mp4"><img src="assets/jelly_demo_1_preview.gif" alt="Jelly Demo 1 GIF" width="170" /></a><br/>**[▶ Full MP4 (41.7s)](assets/jelly_demo_1.mp4)** | <a href="assets/jelly_demo_2.mp4"><img src="assets/jelly_demo_2_preview.gif" alt="Jelly Demo 2 GIF" width="260" /></a><br/>**[▶ Full MP4 (60.7s)](assets/jelly_demo_2.mp4)** |
 
 ---
 
