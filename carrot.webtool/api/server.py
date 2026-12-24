@@ -344,7 +344,21 @@ def create_app(
             is_music, music_topic = detect_music_intent(transcript)
             if is_music and music_topic:
                 mp.stop()
-                track = mp.resolve_track(music_topic)
+                # Overlap yt-dlp resolution with the instant TTS cue so music starts ~3x faster
+                resolved_box: Dict[str, Any] = {"track": None}
+                def _resolve_bg() -> None:
+                    resolved_box["track"] = mp.resolve_track(music_topic)
+                t_res = threading.Thread(target=_resolve_bg, daemon=True)
+                t_res.start()
+
+                sq_ack: queue.Queue = queue.Queue()
+                sq_ack.put("Playing your song.")
+                sq_ack.put(None)
+                for ev in vv.stream_sentences_pi_audio(sq_ack, fps=fps):
+                    yield json.dumps(ev) + "\n"
+
+                t_res.join(timeout=15.0)
+                track = resolved_box["track"]
                 if not track:
                     ans_nf = "I could not find that song right now."
                     sq_nf: queue.Queue = queue.Queue()
@@ -356,12 +370,6 @@ def create_app(
                     yield json.dumps({"event": "done", "route": "MUSIC_NOT_FOUND", "answer": ans_nf}) + "\n"
                     return
                 ans_m = f"Playing {track['title']}."
-                sq_m: queue.Queue = queue.Queue()
-                sq_m.put(ans_m)
-                sq_m.put(None)
-                # Speak title FIRST so Bluetooth speaker never clashes with music playback
-                for ev in vv.stream_sentences_pi_audio(sq_m, fps=fps):
-                    yield json.dumps(ev) + "\n"
                 started = mp.start_playback(track)
                 yield json.dumps({"event": "music", "title": track["title"], "playing_on_pi": started}) + "\n"
                 yield json.dumps({"event": "done", "route": "MUSIC_PLAY", "answer": ans_m}) + "\n"

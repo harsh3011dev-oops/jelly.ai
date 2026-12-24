@@ -173,6 +173,9 @@ class MusicPlugin:
                     ytdlp,
                     "--no-playlist",
                     "--no-warnings",
+                    "--force-ipv4",
+                    "--socket-timeout",
+                    "6",
                     "-f",
                     "bestaudio[ext=m4a]/bestaudio",
                     "--print",
@@ -243,14 +246,23 @@ class MusicPlugin:
         new_procs: list[subprocess.Popen] = []
         try:
             if mpv:
-                cmd = [mpv, "--no-video", "--really-quiet", "--no-terminal", media_url]
+                cmd = [
+                    mpv,
+                    "--no-video",
+                    "--really-quiet",
+                    "--no-terminal",
+                    "--cache-secs=2",
+                    "--demuxer-readahead-secs=2",
+                    "--audio-buffer=0.2",
+                    media_url,
+                ]
                 new_procs.append(subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=None))
             else:
                 ffmpeg = shutil.which("ffmpeg")
                 player = shutil.which("pw-play") or shutil.which("paplay") or shutil.which("aplay")
                 if not ffmpeg or not player:
                     return False
-                fcmd = [ffmpeg, "-loglevel", "error", "-re"]
+                fcmd = [ffmpeg, "-loglevel", "error", "-probesize", "256k", "-analyzeduration", "500000"]
                 if not is_local:
                     fcmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2"]
                 fcmd += ["-i", media_url, "-t", str(max_seconds), "-vn", "-f", "wav", "-ac", "1", "-ar", "22050", "pipe:1"]
