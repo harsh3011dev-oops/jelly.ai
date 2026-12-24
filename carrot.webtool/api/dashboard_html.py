@@ -63,6 +63,15 @@ DASHBOARD_HTML = """<!doctype html>
   }
   .meta { font-size: .76rem; color: var(--muted); margin-top: 6px; display: flex; gap: 10px; flex-wrap: wrap; }
   .check { display: inline-flex; align-items: center; gap: 6px; font-size: .84rem; color: var(--muted); margin-top: 8px; }
+  .logs {
+    background: #060913; border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: .78rem; line-height: 1.45; max-height: 220px; overflow-y: auto;
+    color: #cbd5e1; white-space: pre-wrap;
+  }
+  .log-row { border-bottom: 1px dashed rgba(148,163,184,.12); padding: 2px 0; }
+  .log-k { color: var(--accent); font-weight: 700; }
+  .btn-sm { padding: 6px 10px; font-size: .78rem; background: #334155; }
   footer { text-align: center; font-size: .8rem; color: var(--muted); margin-top: 16px; }
   a { color: var(--accent); text-decoration: none; }
 </style>
@@ -115,10 +124,22 @@ DASHBOARD_HTML = """<!doctype html>
     <div id="videoHint" class="meta"></div>
   </div>
 
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+      <div class="label" style="margin:0;">Live Server Logs</div>
+      <div style="display:flex;gap:6px;">
+        <button class="btn-sm" onclick="testPromptVoice()">Test Speaker</button>
+        <button class="btn-sm" onclick="clearLogs()">Clear</button>
+      </div>
+    </div>
+    <div id="logsBox" class="logs">Waiting for logs...</div>
+  </div>
+
   <footer>
     <a href="/docs">API Docs (/docs)</a> &nbsp;•&nbsp;
     <a href="/health">Health JSON</a> &nbsp;•&nbsp;
-    <a href="/v1/music/status">Music Status</a>
+    <a href="/v1/music/status">Music Status</a> &nbsp;•&nbsp;
+    <a href="/v1/logs">Logs JSON</a>
   </footer>
 </div>
 
@@ -236,8 +257,42 @@ async function playVideo() {
   }
 }
 
+async function refreshLogs() {
+  try {
+    const r = await fetch('/v1/logs?limit=60');
+    const d = await r.json();
+    const box = $('logsBox');
+    const items = d.logs || [];
+    if (!items.length) {
+      box.textContent = 'No logs yet.';
+      return;
+    }
+    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+    box.innerHTML = items.map(x =>
+      `<div class="log-row">[${x.ts}] <span class="log-k">${x.kind}</span> ${x.msg.replace(/</g,'&lt;')}</div>`
+    ).join('');
+    if (atBottom) box.scrollTop = box.scrollHeight;
+  } catch (e) {}
+}
+
+async function clearLogs() {
+  try {
+    await fetch('/v1/logs/clear', { method: 'POST' });
+    await refreshLogs();
+  } catch (e) {}
+}
+
+async function testPromptVoice() {
+  try {
+    await fetch('/v1/tts/next_question/play_pi?fps=12');
+    await refreshLogs();
+  } catch (e) {}
+}
+
 refreshStatus();
+refreshLogs();
 setInterval(refreshStatus, 4000);
+setInterval(refreshLogs, 2000);
 </script>
 </body>
 </html>

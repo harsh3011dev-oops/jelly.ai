@@ -102,6 +102,8 @@ def create_app(
     voice_service: Optional[VoiceVideoService] = None,
     music_plugin: Optional[MusicPlugin] = None,
 ) -> FastAPI:
+    import collections as _collections
+    import datetime as _dt
     import threading as _threading
 
     app = FastAPI(title="Jelly - PIET Robot NOVA API", version="1.0.0")
@@ -109,6 +111,23 @@ def create_app(
     app.state.voice_service = voice_service or VoiceVideoService()
     app.state.music_plugin = music_plugin or MusicPlugin()
     app.state.orch_lock = _threading.Lock()
+    app.state.event_logs = _collections.deque(maxlen=150)
+
+    def _log(kind: str, msg: str) -> None:
+        ts = _dt.datetime.now().strftime("%H:%M:%S")
+        app.state.event_logs.append({"ts": ts, "kind": kind, "msg": str(msg)[:240]})
+
+    app.state.log_fn = _log
+    _log("SYSTEM", "Jelly API initialized")
+
+    def _prewarm_voice() -> None:
+        try:
+            app.state.voice_service.get_cached_prompt_audio(NEXT_QUESTION_PROMPT, fps=12)
+            _log("VOICE", "Pre-warmed next-question TTS prompt")
+        except Exception:
+            pass
+
+    _threading.Thread(target=_prewarm_voice, daemon=True).start()
 
     def get_orch() -> NovaOrchestrator:
         if app.state.orchestrator is None:
@@ -129,6 +148,7 @@ def create_app(
 
         if detect_music_stop_intent(message):
             stopped = mp.stop()
+            _log("MUSIC", f"Stop requested ({stopped} stopped)")
             answer = f"Music stopped. {NEXT_QUESTION_PROMPT}"
             tts_id = vv.synthesize_and_cache(answer) if want_tts else None
             return ChatResponse(
@@ -150,6 +170,7 @@ def create_app(
             latency_ms = int((time.time() - t0) * 1000)
             if track:
                 started = mp.start_playback(track)
+                _log("MUSIC", f"Playing '{track['title']}' (src={track.get('source')}, ok={started})")
                 answer = f"Playing {track['title']}."
                 tts_id = vv.synthesize_and_cache(answer) if want_tts else None
                 return ChatResponse(
@@ -246,6 +267,17 @@ def create_app(
     def dashboard_home() -> HTMLResponse:
         return HTMLResponse(content=DASHBOARD_HTML)
 
+    @app.get("/v1/logs")
+    def get_logs(limit: int = Query(default=60, ge=1, le=150)) -> Dict[str, Any]:
+        items = list(app.state.event_logs)[-limit:]
+        return {"logs": items, "count": len(items)}
+
+    @app.post("/v1/logs/clear")
+    def clear_logs() -> Dict[str, Any]:
+        app.state.event_logs.clear()
+        _log("SYSTEM", "Logs cleared")
+        return {"status": "cleared"}
+
     @app.get("/health")
     def health() -> Dict[str, Any]:
         orch = get_orch()
@@ -332,6 +364,7 @@ def create_app(
                 return
 
             yield json.dumps({"event": "transcript", "text": transcript}) + "\n"
+            _log("VOICE", f"Heard: {transcript}")
 
             mp = get_music()
             if detect_music_stop_intent(transcript):
@@ -532,6 +565,7 @@ def create_app(
     @app.post("/v1/music/stop")
     def music_stop() -> Dict[str, Any]:
         stopped = get_music().stop() + get_voice().stop_active_video()
+        _log("STOP", f"Manual stop ({stopped} process(es) killed)")
         return {"status": "stopped", "processes_stopped": stopped}
 
     @app.post("/v1/media/stop_check")
@@ -539,7 +573,7 @@ def create_app(
         request: Request,
         sample_rate: int = Query(default=16000, ge=8000, le=48000),
     ) -> Dict[str, Any]:
-        """Lightweight mid-playback check: stops video/music ONLY on 'Jelly stop it'."""
+        """Lightweight mid-playback check: stops video/music ONLY on 'stop it' / 'Jelly stop it'."""
         vv = get_voice()
         mp = get_music()
         raw_body = await request.body()
@@ -551,6 +585,7 @@ def create_app(
             return {"stop": False, "transcript": ""}
         if transcript and detect_jelly_stop_it(transcript):
             stopped = mp.stop() + vv.stop_active_video()
+            _log("STOP_VOICE", f"'{transcript}' -> killed {stopped} proc(s)")
             return {
                 "stop": True,
                 "transcript": transcript,
@@ -558,6 +593,8 @@ def create_app(
                 "tts_pi_play_url": "/v1/tts/next_question/play_pi?fps=12",
                 "text": "Ask your next question.",
             }
+        if transcript:
+            _log("STOP_CHECK", f"Ignored during media: '{transcript}'")
         return {"stop": False, "transcript": transcript}
 
     @app.get("/v1/tts/next_question/play_pi")
