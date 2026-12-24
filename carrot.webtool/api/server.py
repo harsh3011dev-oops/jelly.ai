@@ -416,9 +416,10 @@ def create_app(
             is_vid, vid, target_url, err_msg = vv.resolve_video_query(transcript)
             if is_vid:
                 mp.stop()
+                _log("VIDEO", f"Query '{transcript}' -> id={vid} url={target_url} err={err_msg}")
                 sq_vid: queue.Queue = queue.Queue()
                 ans_vid = (
-                    f"Playing video on Jelly display from {target_url}."
+                    f"Playing video on Jelly display."
                     if (vid and target_url)
                     else (err_msg or "I could not open that video link.")
                 )
@@ -660,7 +661,9 @@ def create_app(
         elif url and is_safe_media_url(url):
             target_url = url
         if not target_url:
+            _log("VIDEO_ERR", f"Missing video URL or expired id={id}")
             raise HTTPException(status_code=404, detail="Video URL or id not found")
+        _log("VIDEO", f"Streaming id={id} fps={fps} start={start} audio={audio}")
         return StreamingResponse(
             vv.stream_esp32_frames(
                 target_url,
@@ -693,7 +696,9 @@ def create_app(
         elif url and is_safe_media_url(url):
             target_url = url
         if not target_url:
+            _log("VIDEO_ERR", f"Missing video URL or expired id={id}")
             raise HTTPException(status_code=404, detail="Video URL or id not found")
+        _log("VIDEO", f"Streaming id={id} fps={fps} start={start} audio={audio}")
         return StreamingResponse(
             vv.stream_esp32_video_audio(target_url, sample_rate=sample_rate, max_seconds=max_seconds),
             media_type="application/octet-stream",

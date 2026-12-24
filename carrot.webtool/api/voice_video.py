@@ -564,7 +564,7 @@ class VoiceVideoService:
                 args += ["-user_agent", user_agent]
             if ".m3u8" not in media_url.lower():
                 args += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2"]
-        args += ["-probesize", "500k", "-analyzeduration", "1000000"]
+        args += ["-probesize", "2M", "-analyzeduration", "3000000"]
         return args
 
     def _register_video_proc(self, proc: Optional[subprocess.Popen]) -> None:
@@ -658,7 +658,7 @@ class VoiceVideoService:
             return
 
         ua = (http_headers or {}).get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-        cmd = [ffmpeg, "-loglevel", "error", "-threads", "2", "-fflags", "+nobuffer", "-flags", "low_delay", "-re"]
+        cmd = [ffmpeg, "-loglevel", "error", "-threads", "2", "-re"]
         cmd += self._ffmpeg_input_args(media_url, user_agent=ua)
         if start_pos > 0:
             cmd += ["-ss", str(start_pos)]
@@ -684,20 +684,20 @@ class VoiceVideoService:
             aud_src = audio_url or media_url
             player = shutil.which("pw-play") or shutil.which("paplay") or shutil.which("aplay")
             if player and is_safe_media_url(aud_src):
-                acmd = [ffmpeg, "-loglevel", "error", "-fflags", "+nobuffer", "-re"]
+                acmd = [ffmpeg, "-loglevel", "error", "-re"]
                 acmd += self._ffmpeg_input_args(aud_src, user_agent=ua)
                 if start_pos > 0:
                     acmd += ["-ss", str(start_pos)]
                 acmd += ["-i", aud_src, "-t", str(dur), "-vn", "-f", "wav", "-ac", "1", "-ar", "22050", "pipe:1"]
-                audio_ff = subprocess.Popen(acmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+                audio_ff = subprocess.Popen(acmd, stdout=subprocess.PIPE, stderr=None, start_new_session=True)
                 play_args = [player, "-"] if os.path.basename(player) != "aplay" else [player, "-q", "-"]
-                audio_play = subprocess.Popen(play_args, stdin=audio_ff.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                audio_play = subprocess.Popen(play_args, stdin=audio_ff.stdout, stdout=subprocess.DEVNULL, stderr=None, start_new_session=True)
                 if audio_ff.stdout is not None:
                     audio_ff.stdout.close()
                 self._register_video_proc(audio_ff)
                 self._register_video_proc(audio_play)
 
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=None, start_new_session=True)
         self._register_video_proc(proc)
         try:
             assert proc.stdout is not None
