@@ -42,7 +42,8 @@ JELLY_STOP_IT_RE = re.compile(
     r"[\s,.:;!-]*(?:please\s+|plz\s+)?"
     r"(?:stop|stock|pause|close|cancel|end|quit|shut\s*up|band\s+karo|roko)"
     r"(?:\s+(?:it|this|that|now|playing|the\s+video|this\s+video|video|the\s+music|music|the\s+song|song|stream))?\b"
-    r"|\bstop\s+(?:it|the\s+video|this\s+video|the\s+music|the\s+song)[\s,.:;!-]*(?:please\s+)?(?:jelly|jely|gelly|shelly|kelly)\b",
+    r"|\b(?<!don't\s)(?<!do\snot\s)(?<!never\s)(?:stop|stock|pause)\s+(?:it|this\s+video|the\s+video|video|this\s+song|the\s+song|song|the\s+music|music|playing|stream)(?:\s+(?:please|now|jelly))?\b"
+    r"|\b(?:video|music|song|gaana|gana)\s+(?:band(?:\s+karo)?|roko)\b",
     re.IGNORECASE,
 )
 
@@ -163,7 +164,7 @@ _STT_NOISE_PHRASES = {
 
 
 _CAMPUS_WHISPER_PROMPT = (
-    "Jelly stop it, Jelly stop video, Jelly stop music, "
+    "stop it, Jelly stop it, stop video, stop music, "
     "PIET, Panipat Institute of Engineering and Technology, Samalkha, Kurukshetra University, "
     "BTech, CSE, AIML, HOD, Chairman Hari Om Tayal, Rakesh Tayal, Shubham Tayal, "
     "CSK, Chennai Super Kings, IPL."
