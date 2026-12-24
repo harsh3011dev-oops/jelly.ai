@@ -30,6 +30,7 @@ from api.voice_video import (
     VoiceVideoService,
     clean_text_for_tts,
     compute_lipsync_timeline,
+    detect_jelly_stop_it,
     is_safe_media_url,
     split_ready_tts_chunks,
     wav_to_pcm16,
@@ -517,8 +518,34 @@ def create_app(
 
     @app.post("/v1/music/stop")
     def music_stop() -> Dict[str, Any]:
-        stopped = get_music().stop()
+        stopped = get_music().stop() + get_voice().stop_active_video()
         return {"status": "stopped", "processes_stopped": stopped}
+
+    @app.post("/v1/media/stop_check")
+    async def media_stop_check(
+        request: Request,
+        sample_rate: int = Query(default=16000, ge=8000, le=48000),
+    ) -> Dict[str, Any]:
+        """Lightweight mid-playback check: stops video/music ONLY on 'Jelly stop it'."""
+        vv = get_voice()
+        mp = get_music()
+        raw_body = await request.body()
+        if not raw_body:
+            return {"stop": False, "transcript": ""}
+        try:
+            transcript = vv.transcribe(raw_body, sample_rate=sample_rate)
+        except RuntimeError:
+            return {"stop": False, "transcript": ""}
+        if transcript and detect_jelly_stop_it(transcript):
+            stopped = mp.stop() + vv.stop_active_video()
+            return {
+                "stop": True,
+                "transcript": transcript,
+                "processes_stopped": stopped,
+                "tts_pi_play_url": "/v1/tts/next_question/play_pi?fps=12",
+                "text": "Ask your next question.",
+            }
+        return {"stop": False, "transcript": transcript}
 
     @app.get("/v1/tts/next_question/play_pi")
     def play_next_question_prompt(fps: int = Query(default=12, ge=4, le=20)) -> Dict[str, Any]:
@@ -559,6 +586,7 @@ def create_app(
         h: int = Query(default=128, ge=64, le=240),
         fps: int = Query(default=12, ge=2, le=24),
         max_seconds: int = Query(default=0, ge=0, le=3600),
+        start: int = Query(default=0, ge=0, le=36000),
         audio: str = Query(default="none"),
         demo: bool = Query(default=False),
     ):
@@ -594,6 +622,7 @@ def create_app(
                 pre_video_url=pre_video_url,
                 pre_audio_url=pre_audio_url,
                 http_headers=http_headers,
+                start_seconds=start,
             ),
             media_type="application/octet-stream",
         )
