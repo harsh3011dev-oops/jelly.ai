@@ -17,13 +17,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from api.dashboard_html import DASHBOARD_HTML
 from api.music_plugin import MusicPlugin, detect_music_intent, detect_music_stop_intent
 from api.voice_video import (
     NEXT_QUESTION_PROMPT,
@@ -240,6 +241,10 @@ def create_app(
             tts_pcm_url=f"/v1/tts/{tts_id}.pcm" if tts_id else None,
             tts_pi_play_url=f"/v1/tts/{tts_id}/play_pi" if tts_id else None,
         )
+
+    @app.get("/", response_class=HTMLResponse, include_in_schema=False)
+    def dashboard_home() -> HTMLResponse:
+        return HTMLResponse(content=DASHBOARD_HTML)
 
     @app.get("/health")
     def health() -> Dict[str, Any]:
