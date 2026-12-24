@@ -8,11 +8,11 @@
 
 | ESP32-S3 Avatar Client (`READY (SPEAK)`) | Demo 1 (`41.7s`) | Demo 2 (`60.7s`) |
 | :---: | :---: | :---: |
-| <img src="assets/jelly_esp32_ready.jpg" alt="Jelly ESP32-S3 Ready" width="320" /> | <a href="https://github.com/harsh3011dev-oops/jelly.ai/blob/main/assets/jelly_demo_1.mp4"><img src="assets/jelly_demo_1_preview.gif" alt="Jelly Demo 1 GIF" width="170" /></a><br/>[▶ Watch Demo 1 (MP4)](https://github.com/harsh3011dev-oops/jelly.ai/blob/main/assets/jelly_demo_1.mp4) | <a href="https://github.com/harsh3011dev-oops/jelly.ai/blob/main/assets/jelly_demo_2.mp4"><img src="assets/jelly_demo_2_preview.gif" alt="Jelly Demo 2 GIF" width="260" /></a><br/>[▶ Watch Demo 2 (MP4)](https://github.com/harsh3011dev-oops/jelly.ai/blob/main/assets/jelly_demo_2.mp4) |
+| <img src="assets/jelly_esp32_ready.jpg" alt="Jelly ESP32-S3 Ready" width="320" /> | <a href="https://raw.githubusercontent.com/harsh3011dev-oops/jelly.ai/main/assets/jelly_demo_1.mp4"><img src="assets/jelly_demo_1_preview.gif" alt="Jelly Demo 1 GIF" width="170" /></a><br/>[▶ Play Demo 1 (MP4, 1.4 MB)](https://raw.githubusercontent.com/harsh3011dev-oops/jelly.ai/main/assets/jelly_demo_1.mp4) | <a href="https://raw.githubusercontent.com/harsh3011dev-oops/jelly.ai/main/assets/jelly_demo_2.mp4"><img src="assets/jelly_demo_2_preview.gif" alt="Jelly Demo 2 GIF" width="260" /></a><br/>[▶ Play Demo 2 (MP4, 1.9 MB)](https://raw.githubusercontent.com/harsh3011dev-oops/jelly.ai/main/assets/jelly_demo_2.mp4) |
 
-**Direct Video Links:**
-- **Demo 1 (41.7s, Voice + Lip-Sync):** https://github.com/harsh3011dev-oops/jelly.ai/blob/main/assets/jelly_demo_1.mp4 ([direct download](https://github.com/harsh3011dev-oops/jelly.ai/raw/main/assets/jelly_demo_1.mp4))
-- **Demo 2 (60.7s, Full Landscape Demo):** https://github.com/harsh3011dev-oops/jelly.ai/blob/main/assets/jelly_demo_2.mp4 ([direct download](https://github.com/harsh3011dev-oops/jelly.ai/raw/main/assets/jelly_demo_2.mp4))
+**Direct Video Links (click to play/stream immediately):**
+- **Demo 1 (41.7s, Voice + Lip-Sync, 1.4 MB):** https://raw.githubusercontent.com/harsh3011dev-oops/jelly.ai/main/assets/jelly_demo_1.mp4
+- **Demo 2 (60.7s, Full Landscape Demo, 1.9 MB):** https://raw.githubusercontent.com/harsh3011dev-oops/jelly.ai/main/assets/jelly_demo_2.mp4
 
 ---
 
