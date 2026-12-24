@@ -720,24 +720,28 @@ class VoiceVideoService:
         audio_f32 = self._wav_to_float32_16k(wav_bytes)
         if len(audio_f32) < 6400: # < 0.4s
             return ""
+        # Remove any MEMS mic DC offset before measuring energy and decoding
+        audio_f32 = (audio_f32 - float(np.mean(audio_f32))).astype(np.float32)
+
         # Balanced loudness gate: ignore quiet room hiss/fan while reliably catching clear speech at normal distance
         rms = float(np.sqrt(np.mean(audio_f32 ** 2)))
         peak = float(np.max(np.abs(audio_f32)))
-        if rms < 0.010 or peak < 0.055:
+        if rms < 0.008 or peak < 0.045:
             return ""
 
         # Gentle peak normalization for INMP441 mic so quiet/medium distance English speech decodes cleanly
-        if 0.055 <= peak < 0.55:
-            gain = min(6.0, 0.55 / peak)
+        if 0.045 <= peak < 0.70:
+            gain = min(8.0, 0.70 / peak)
             audio_f32 = np.clip(audio_f32 * gain, -1.0, 1.0).astype(np.float32)
 
         segments, _ = self._whisper_model.transcribe(
             audio_f32,
-            beam_size=2,
+            beam_size=5,
+            temperature=0.0,
             language="en",
             initial_prompt=_CAMPUS_WHISPER_PROMPT,
             vad_filter=True,
-            vad_parameters={"min_speech_duration_ms": 200, "min_silence_duration_ms": 450, "threshold": 0.50},
+            vad_parameters={"min_speech_duration_ms": 150, "min_silence_duration_ms": 400, "threshold": 0.40},
             condition_on_previous_text=False,
         )
         kept = []
