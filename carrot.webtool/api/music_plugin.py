@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -225,7 +226,10 @@ class MusicPlugin:
         for p in procs:
             try:
                 if p.poll() is None:
-                    p.kill()
+                    try:
+                        os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+                    except Exception:
+                        p.kill()
                     p.wait(timeout=1.5)
                     stopped += 1
             except Exception:
@@ -256,7 +260,7 @@ class MusicPlugin:
                     "--audio-buffer=0.2",
                     media_url,
                 ]
-                new_procs.append(subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=None))
+                new_procs.append(subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=None, start_new_session=True))
             else:
                 ffmpeg = shutil.which("ffmpeg")
                 player = shutil.which("pw-play") or shutil.which("paplay") or shutil.which("aplay")
@@ -266,9 +270,9 @@ class MusicPlugin:
                 if not is_local:
                     fcmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2"]
                 fcmd += ["-i", media_url, "-t", str(max_seconds), "-vn", "-f", "wav", "-ac", "1", "-ar", "22050", "pipe:1"]
-                ff_proc = subprocess.Popen(fcmd, stdout=subprocess.PIPE, stderr=None)
+                ff_proc = subprocess.Popen(fcmd, stdout=subprocess.PIPE, stderr=None, start_new_session=True)
                 play_args = [player, "-"] if os.path.basename(player) != "aplay" else [player, "-q", "-"]
-                pl_proc = subprocess.Popen(play_args, stdin=ff_proc.stdout, stdout=subprocess.DEVNULL, stderr=None)
+                pl_proc = subprocess.Popen(play_args, stdin=ff_proc.stdout, stdout=subprocess.DEVNULL, stderr=None, start_new_session=True)
                 if ff_proc.stdout is not None:
                     ff_proc.stdout.close()
                 new_procs.extend([ff_proc, pl_proc])

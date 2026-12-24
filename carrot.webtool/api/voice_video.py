@@ -14,6 +14,7 @@ import io
 import os
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -37,10 +38,11 @@ VIDEO_PLAY_RE = re.compile(
 
 
 JELLY_STOP_IT_RE = re.compile(
-    r"\b(?:jelly|jely|jellie|gelly|geli|shelly|kelly)\b"
+    r"\b(?:jelly|jely|jellie|gelly|geli|shelly|kelly|charlie|july)\b"
     r"[\s,.:;!-]*(?:please\s+|plz\s+)?"
-    r"(?:stop|pause|close|cancel|end|quit|band\s+karo|roko)"
-    r"(?:\s+(?:it|this|that|now|playing|the\s+video|this\s+video|video|the\s+music|music|the\s+song|song|stream))?\b",
+    r"(?:stop|stock|pause|close|cancel|end|quit|shut\s*up|band\s+karo|roko)"
+    r"(?:\s+(?:it|this|that|now|playing|the\s+video|this\s+video|video|the\s+music|music|the\s+song|song|stream))?\b"
+    r"|\bstop\s+(?:it|the\s+video|this\s+video|the\s+music|the\s+song)[\s,.:;!-]*(?:please\s+)?(?:jelly|jely|gelly|shelly|kelly)\b",
     re.IGNORECASE,
 )
 
@@ -161,9 +163,10 @@ _STT_NOISE_PHRASES = {
 
 
 _CAMPUS_WHISPER_PROMPT = (
+    "Jelly stop it, Jelly stop video, Jelly stop music, "
     "PIET, Panipat Institute of Engineering and Technology, Samalkha, Kurukshetra University, "
     "BTech, CSE, AIML, HOD, Chairman Hari Om Tayal, Rakesh Tayal, Shubham Tayal, "
-    "Jelly, CSK, Chennai Super Kings, IPL."
+    "CSK, Chennai Super Kings, IPL."
 )
 
 _CAMPUS_CTX_WORDS = (
@@ -583,7 +586,10 @@ class VoiceVideoService:
         for p in procs:
             try:
                 if p.poll() is None:
-                    p.kill()
+                    try:
+                        os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+                    except Exception:
+                        p.kill()
                     p.wait(timeout=1.5)
                     stopped += 1
             except Exception:
@@ -682,15 +688,15 @@ class VoiceVideoService:
                 if start_pos > 0:
                     acmd += ["-ss", str(start_pos)]
                 acmd += ["-i", aud_src, "-t", str(dur), "-vn", "-f", "wav", "-ac", "1", "-ar", "22050", "pipe:1"]
-                audio_ff = subprocess.Popen(acmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                audio_ff = subprocess.Popen(acmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
                 play_args = [player, "-"] if os.path.basename(player) != "aplay" else [player, "-q", "-"]
-                audio_play = subprocess.Popen(play_args, stdin=audio_ff.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                audio_play = subprocess.Popen(play_args, stdin=audio_ff.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
                 if audio_ff.stdout is not None:
                     audio_ff.stdout.close()
                 self._register_video_proc(audio_ff)
                 self._register_video_proc(audio_play)
 
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
         self._register_video_proc(proc)
         try:
             assert proc.stdout is not None
