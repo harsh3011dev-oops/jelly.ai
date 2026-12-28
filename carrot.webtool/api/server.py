@@ -417,7 +417,7 @@ def create_app(
                 if state_box["abstain_deferred"]:
                     return
                 state_box["buf"] += tok
-                chunks, rem = split_ready_tts_chunks(state_box["buf"])
+                chunks, rem = split_ready_tts_chunks(state_box["buf"], min_sentence_chars=12, clause_flush_chars=42)
                 if not chunks:
                     return
                 if not state_box["first_checked"]:
@@ -434,9 +434,9 @@ def create_app(
                 with app.state.orch_lock:
                     prev_cb = getattr(orch, "_stream_token_cb", None)
                     prev_status_cb = getattr(orch, "_status_cb", None)
-                    # Keep live token callback disabled until the single final answer is verified
-                    # (prevents double speaking: refusal/draft + NOVA corrected answer).
-                    orch._stream_token_cb = None
+                    # Stream sentence-by-sentence TTS live while Jelly generates on INTERNAL_LLM;
+                    # main.py keeps _allow_live_token_cb=False on RAG/Web/College so verified routes never double-speak.
+                    orch._stream_token_cb = _on_token
                     orch._status_cb = _on_status
                     try:
                         _on_status("THINKING...")
@@ -447,11 +447,21 @@ def create_app(
                         cleaned = clean_text_for_tts(final_ans)
                         state_box["answer"] = cleaned if state_box["route"] == "COLLEGE" else final_ans
 
-                        parts, tail = split_ready_tts_chunks(cleaned, min_sentence_chars=6, clause_flush_chars=80)
-                        for p in parts:
-                            sentence_q.put(p)
-                        if tail.strip():
-                            sentence_q.put(tail.strip())
+                        if state_box["emitted_any"]:
+                            # Flush only the remaining unspoken tail from live streaming
+                            tail_txt = clean_text_for_tts(state_box["buf"])
+                            if tail_txt:
+                                parts, tail = split_ready_tts_chunks(tail_txt, min_sentence_chars=6, clause_flush_chars=80)
+                                for p in parts:
+                                    sentence_q.put(p)
+                                if tail.strip():
+                                    sentence_q.put(tail.strip())
+                        else:
+                            parts, tail = split_ready_tts_chunks(cleaned, min_sentence_chars=6, clause_flush_chars=80)
+                            for p in parts:
+                                sentence_q.put(p)
+                            if tail.strip():
+                                sentence_q.put(tail.strip())
                     except Exception as exc:
                         err_msg = "Sorry, I had trouble answering that. Please try again."
                         state_box["route"] = "ERROR"
