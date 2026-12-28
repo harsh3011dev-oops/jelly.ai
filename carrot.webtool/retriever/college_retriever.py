@@ -1248,13 +1248,16 @@ class CollegeRetriever:
         scored: List[Tuple[float, int, str]] = []
         for idx, s in enumerate(sents):
             sl = s.lower()
-            if self.BOILERPLATE_LINE_RE.match(s) or "[" in s and "college office" in sl:
+            if self.BOILERPLATE_LINE_RE.match(s) or ("[" in s and "college office" in sl):
+                continue
+            # Skip FAQ questions and broken mid-sentence fragments (e.g. "(AI) and Machine Learning (ML).")
+            if s.endswith("?") or re.match(r"^[\(\[,;:\-]", s):
                 continue
             hits = sum(1 for t in q_toks if re.search(rf"\b{re.escape(t)}\b", sl))
             wc = len(s.split())
             if wc > 75:
                 continue
-            term_bonus = 2.0 if re.search(r"[.!?]$", s) else 0.0
+            term_bonus = 2.0 if s.endswith(".") else 0.0
             scored.append((hits * 10.0 + term_bonus - idx * 0.25, idx, s))
 
         if not scored:

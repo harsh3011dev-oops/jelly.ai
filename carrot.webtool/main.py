@@ -853,6 +853,26 @@ class NovaOrchestrator:
             finally:
                 self._suppress_stream_print = prev_col_suppress
 
+            # Guard against broken 1.5B fragments (e.g. "As per the document dated 2026-09-18, (AI) and Machine Learning (ML).")
+            _frag_body = re.sub(r"^as per the document dated [^,]+,\s*", "", response_text.strip(), flags=re.I).strip()
+            _is_broken_fragment = bool(
+                college_docs
+                and not col_abstain_re.search(response_text)
+                and (
+                    (re.match(r"^as per the document dated [^,]+,\s*", response_text.strip(), re.I) and (len(_frag_body.split()) < 6 or re.match(r"^[\(\[,;:\-]", _frag_body)))
+                    or (len(response_text.strip().split()) < 4 and response_text.strip().endswith("."))
+                )
+            )
+            if _is_broken_fragment:
+                b_doc = self.college_db.select_best_extractive_doc(effective_query, college_docs) or college_docs[0]
+                ext_fix = self.college_db.extract_best_sentences(effective_query, b_doc, max_sentences=2) if b_doc else None
+                if not ext_fix:
+                    ext_fix = self.output_filter.best_extractive_sentence(effective_query, [b_doc])
+                if ext_fix:
+                    response_text = clean_mojibake(ext_fix)
+                    college_docs = [b_doc] + [d for d in college_docs if d is not b_doc]
+                    self.college_extractive_fires += 1
+
             is_abstained = bool(col_abstain_re.search(response_text)) and "1,19,200" not in response_text
             if is_abstained:
                 verified = VerifiedResponse(
@@ -1098,16 +1118,36 @@ class NovaOrchestrator:
         - If retrieved documents exceed 6,500 chars, keeps top-ranked evidence AND scans all remaining
           chunk windows across the full dataset so late facts are never missed.
         """
+        _is_office_ev_q = bool(
+            re.search(
+                r"\bwho\s+is\s+(?:the\s+)?(?:current\s+)?(prime\s+minister|president|vice\s+president|chief\s+minister|governor|ceo|chairman|director|head\s+coach|captain)\s+of\b",
+                user_query,
+                re.I,
+            )
+        )
+        _incumbent_sig_re = re.compile(
+            r"\b(incumbent|current\s+(?:president|prime\s+minister|head\s+coach|coach|captain|ceo|chairman|director)|"
+            r"\d+(?:st|nd|rd|th)\s+and\s+current|has\s+served\s+as|serves\s+as\s+the\s+\d+|"
+            r"replaces|replaced|announced\s+.{0,40}\bas\s+(?:their\s+|the\s+)?(?:new\s+)?(?:head\s+coach|coach|captain|ceo|chairman|director))\b",
+            re.I,
+        )
         all_chunks = []
         for doc in docs:
             doc_chunks = chunk_document(doc)
             for c in doc_chunks:
                 c.relevance_score = score_chunk(user_query, c)
+                if _is_office_ev_q:
+                    # Prefer explicit incumbent / appointment / recent-date chunks over old or generic office definitions
+                    if _incumbent_sig_re.search(c.text or ""):
+                        c.relevance_score += 2.5
+                    dm = re.search(r"(20\d{2})-(\d{2})-(\d{2})", str(c.published_date or ""))
+                    if dm:
+                        c.relevance_score += (int(dm.group(1)) - 2020) * 0.15 + int(dm.group(2)) * 0.01
                 all_chunks.append(c)
 
         max_ev_chars = int(getattr(settings, "MAX_EVIDENCE_TOKENS", 1000) * 3.8)
         if getattr(settings, "LLM_BACKEND", "") == "llama_cpp":
-            max_ev_chars = min(max_ev_chars, 1200)
+            max_ev_chars = min(max_ev_chars, 1800)
         if not all_chunks:
             blocks = []
             used = 0
@@ -1312,6 +1352,20 @@ class NovaOrchestrator:
                 print(f"\n{GREEN}[WIKIPEDIA SUMMARY]{RESET} -> Fast factual lookup: {wiki_doc.title}")
                 return [wiki_doc]
 
+        # Smart incumbent rewrite for "who is [the] [current] <office> of <entity>"
+        office_m = re.search(
+            r"\b(?:current\s+)?(prime\s+minister|president|vice\s+president|chief\s+minister|governor|ceo|chairman|director|head\s+coach|captain)\s+of\s+([a-z][a-z\s]{1,40})$",
+            re.sub(r"[?.!,]+$", "", user_query.strip()),
+            re.IGNORECASE,
+        )
+        if office_m:
+            office_role = office_m.group(1).strip()
+            office_entity = office_m.group(2).strip()
+            search_queries = [
+                f"current {office_role} of {office_entity} incumbent name",
+                f"who is the current {office_role} of {office_entity}",
+            ]
+
         self._emit_status("SEARCHING WEB...")
         max_res = 3 if getattr(settings, "LLM_BACKEND", "") == "llama_cpp" else settings.MAX_SEARCH_RESULTS
         print(f"\n{CYAN}[LIVE WEB SEARCH]{RESET} -> Searching DuckDuckGo keywords: {search_queries}")
@@ -1352,9 +1406,18 @@ class NovaOrchestrator:
                 "Keep your answer short and spoken (1 to 3 sentences, no markdown, no bullet points, no emojis), "
                 "unless detailed explanation is asked. Never invent dates, events, or facts outside the Context."
             )
+        if re.search(
+            r"\bwho\s+is\s+(?:the\s+)?(?:current\s+)?(prime\s+minister|president|vice\s+president|chief\s+minister|governor|ceo|chairman|director|head\s+coach|captain)\s+of\b",
+            user_query,
+            re.IGNORECASE,
+        ):
+            active_system_prompt += (
+                " For 'who is the current <office>' questions, state the name of the current incumbent person holding "
+                "the office today. Do not give only a generic definition of the office, and do not name a former officeholder."
+            )
         max_toks = settings.MAX_TOKENS_DETAIL if variant == "GENERAL_DETAIL" else settings.MAX_TOKENS_DEFAULT
         if getattr(settings, "LLM_BACKEND", "") == "llama_cpp" and variant != "GENERAL_DETAIL":
-            max_toks = min(max_toks, 80)
+            max_toks = min(max_toks, 100)
 
         self._emit_status("WRITING ANSWER...")
         synthesis_prompt = f"Context:\n{evidence_context}\n\nQuestion: {user_query}"
@@ -1375,7 +1438,11 @@ class NovaOrchestrator:
         finally:
             self._suppress_stream_print = prev_sup
             self._allow_live_token_cb = prev_live
-        return clean_mojibake(self.output_filter.check(raw_gen).text)
+        cleaned_out = clean_mojibake(self.output_filter.check(raw_gen).text).strip()
+        # Strip stray single-line markdown bullet prefix (e.g. "- CSK are currently...")
+        if "\n" not in cleaned_out:
+            cleaned_out = re.sub(r"^\s*[-•*]\s+", "", cleaned_out).strip()
+        return cleaned_out
 
     def _try_india_kb(
         self, user_query: str, effective_query: str, start_total: float
@@ -1456,9 +1523,23 @@ class NovaOrchestrator:
             if india_verified is not None:
                 return india_verified
 
+        _is_officeholder_q = bool(
+            re.search(
+                r"\bwho\s+is\s+(?:the\s+)?(?:current\s+)?(prime\s+minister|president|vice\s+president|chief\s+minister|governor|ceo|chairman|director|head\s+coach|captain)\s+of\s+[a-z]",
+                effective_query,
+                re.I,
+            )
+        )
+        _office_def_re = re.compile(
+            r"\b(?:is|serves\s+as)\s+(?:the\s+)?(?:head\s+of\s+(?:the\s+)?(?:government|state)|constitutional\s+head|nominal\s+head|highest\s+constitutional)\b",
+            re.I,
+        )
         skip_stale_cache = bool(
-            decision.is_time_sensitive
-            and re.search(r"\b(price|rate|gold|silver|nifty|sensex|stock|share|bitcoin|score|standings?|table|position|rank|weather|today|current|latest)\b", effective_query, re.I)
+            _is_officeholder_q
+            or (
+                decision.is_time_sensitive
+                and re.search(r"\b(price|rate|gold|silver|nifty|sensex|stock|share|bitcoin|score|standings?|table|position|rank|weather|today|current|latest)\b", effective_query, re.I)
+            )
         )
         # Fast exact Q&A memory recall (instant ~0.01s, zero hallucination, always matches prior VERIFIED answer)
         if not skip_stale_cache:

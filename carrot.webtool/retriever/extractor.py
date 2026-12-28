@@ -295,7 +295,13 @@ class WebContentExtractor:
                     error_message=f"Exceeded total web extraction budget ({budget:.1f}s). Search snippet retained.",
                 )
 
+        from retriever.news_db_retriever import clean_mojibake
         docs = list(docs_by_idx.values())
+        for d in docs:
+            if d.clean_text:
+                d.clean_text = clean_mojibake(d.clean_text)
+            if d.title:
+                d.title = clean_mojibake(d.title)
         docs.sort(key=lambda d: d.source_index)
         return docs
 

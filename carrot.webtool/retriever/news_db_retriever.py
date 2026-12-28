@@ -31,7 +31,7 @@ STOPWORDS = {
 
 
 def clean_mojibake(text: str) -> str:
-    """Fix common UTF-8 bytes mis-decoded as Latin-1 (e.g. 'massâ€“energy' -> 'mass–energy')."""
+    """Fix UTF-8 bytes mis-decoded as Latin-1/Windows-1252 (e.g. 'â‚¹12,595' -> '₹12,595', 'â\\x82¹12,595' -> '₹12,595')."""
     if not text:
         return ""
     out = text
@@ -39,10 +39,47 @@ def clean_mojibake(text: str) -> str:
         ("â€“", "–"), ("â€”", "—"), ("â€˜", "'"), ("â€™", "'"),
         ("â€œ", '"'), ("â€\x9d", '"'), ("â€\xa0", " "), ("Â ", " "),
         ("â€¢", "•"), ("â€¦", "..."), ("Â°", "°"), ("â‚¹", "₹"),
+        ("â\x82¹", "₹"), ("â\x80\x9c", '"'), ("â\x80\x9d", '"'),
+        ("â\x80\x98", "'"), ("â\x80\x99", "'"), ("â\x80\x93", "–"),
+        ("â\x80\x94", "—"), ("â\x80\xa2", "•"), ("â\x80\xa6", "..."),
+        ("â\x80\xa0", " "),
     ):
         if bad in out:
             out = out.replace(bad, good)
-    return out
+    # Then try full Latin-1 -> UTF-8 repair for any remaining mojibake (including C1 \x80-\x9f)
+    _has_moji = bool(
+        re.search(
+            r"[ÃÄÅáâ][\x80-\xbf\u20ac\u201a\u201e\u2026\u2020\u2021\u02c6\u2030\u0160\u2039\u0152\u017d"
+            r"\u2018\u2019\u201c\u201d\u2022\u2013\u2014\u02dc\u2122\u0161\u203a\u0153\u017e\u0178]"
+            r"|Â[\x80-\xbf ]",
+            out,
+        )
+    )
+    if _has_moji:
+        try:
+            out = out.encode("latin-1").decode("utf-8")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            try:
+                out = out.encode("cp1252").decode("utf-8")
+            except (UnicodeEncodeError, UnicodeDecodeError):
+                # Mixed Unicode + mojibake string: repair individual Latin-1 UTF-8 byte runs
+                def _fix_run(m: re.Match) -> str:
+                    s = m.group(0)
+                    for enc in ("latin-1", "cp1252"):
+                        try:
+                            return s.encode(enc).decode("utf-8")
+                        except (UnicodeEncodeError, UnicodeDecodeError):
+                            pass
+                    return s
+
+                out = re.sub(
+                    r"(?:[ÃÄÅÂ][\x80-\xbf\u0080-\u00ff]|[\u00e0-\u00ef][\x80-\xbf\u20ac\u201a\u201e\u2026\u2020\u2021\u02c6\u2030\u0160\u2039\u0152\u017d\u2018\u2019\u201c\u201d\u2022\u2013\u2014\u02dc\u2122\u0161\u203a\u0153\u017e\u0178]{1,2})+",
+                    _fix_run,
+                    out,
+                )
+    if "â€" in out:
+        out = out.replace("â€", '"')
+    return re.sub(r"\s+", " ", out).strip() if "\n" not in out else out
 
 
 def normalize_qa_key(query: str) -> str:
@@ -382,11 +419,12 @@ class LocalNewsRetriever:
 
             scored_rows.sort(key=lambda x: x[0], reverse=True)
             for idx, (_, r) in enumerate(scored_rows[:limit], start=1):
-                clean_content = r["content"]
+                clean_content = clean_mojibake(r["content"] or "")
+                clean_title = clean_mojibake(r["title"] or "News Article")
                 results.append(
                     ExtractedDocument(
                         source_index=idx,
-                        title=r["title"] or "News Article",
+                        title=clean_title,
                         url=r["url"],
                         clean_text=clean_content,
                         published_date=r["published_at"],
