@@ -8,6 +8,7 @@ Endpoints:
 - POST /v1/session/reset
 """
 
+import asyncio
 import json
 import shutil
 import sqlite3
@@ -707,7 +708,7 @@ def create_app(
         return {"status": "reset", "session_id": req.session_id}
 
     # ── ESP32-S3 Camera -> Pi Face Detection/Recognition (Tailscale Web Stream; NEVER on TFT) ──
-    app.state.camera = CameraVisionManager(detect_every_n=2)
+    app.state.camera = CameraVisionManager(detect_every_n=3)
 
     def get_camera() -> CameraVisionManager:
         return app.state.camera
@@ -717,7 +718,8 @@ def create_app(
         body = await request.body()
         if not body:
             raise HTTPException(status_code=400, detail="Empty JPEG frame")
-        return get_camera().ingest_frame(body)
+        # Offload OpenCV decode + YuNet detection off the asyncio event loop so voice/chat NEVER stall!
+        return await asyncio.to_thread(get_camera().ingest_frame, body)
 
     @app.get("/v1/camera/stream")
     def camera_mjpeg_stream():

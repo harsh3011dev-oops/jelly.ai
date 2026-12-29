@@ -58,6 +58,7 @@
 
 bool cameraReady = false;
 bool cameraStreamEnabled = true;
+volatile bool voiceBusy = false; // Pause camera upload during voice/thinking so Wi-Fi never stalls
 
 // ── OceanLabz ESP32-S3 Pin Map ────────────────────────────────────────────
 #define MIC_SCK   2
@@ -1041,7 +1042,9 @@ void pollHandsFreeVad() {
   }
   Serial.printf("[VAD] Clear voice captured %u bytes (%u ms, active=%u, peak=%u)\n",
                 (unsigned)recorded, (unsigned)durMs, (unsigned)activeFrames, (unsigned)peakAmp);
+  voiceBusy = true;
   postVoiceBufferAndRespond(recorded);
+  voiceBusy = false;
 }
 
 void recordAndSendVoice() {
@@ -1230,12 +1233,12 @@ void cameraUploadTask(void *pvParameters) {
   Serial.println("[CAM] upload task started (keep-alive fast mode)");
 
   for (;;) {
-    if (!cameraReady || !cameraStreamEnabled || WiFi.status() != WL_CONNECTED || baseUrl.length() < 8) {
-      if (connOpen) {
+    if (!cameraReady || !cameraStreamEnabled || voiceBusy || WiFi.status() != WL_CONNECTED || baseUrl.length() < 8) {
+      if (connOpen && (!cameraStreamEnabled || WiFi.status() != WL_CONNECTED)) {
         http.end();
         connOpen = false;
       }
-      vTaskDelay(pdMS_TO_TICKS(300));
+      vTaskDelay(pdMS_TO_TICKS(150));
       continue;
     }
 
@@ -1310,7 +1313,7 @@ void cameraUploadTask(void *pvParameters) {
       if (sentOk == 1 || sentOk % 50 == 0) {
         Serial.printf("[CAM] POST ok=%u code=200 len=%u\n", (unsigned)sentOk, (unsigned)jpgLen);
       }
-      vTaskDelay(pdMS_TO_TICKS(5));
+      vTaskDelay(pdMS_TO_TICKS(80));
     } else {
       if (millis() - lastErrLogMs >= 4000) {
         lastErrLogMs = millis();
@@ -1400,7 +1403,9 @@ void loop() {
   if (digitalRead(BTN_PTT) == LOW) {
     delay(25);
     if (digitalRead(BTN_PTT) == LOW) {
+      voiceBusy = true;
       recordAndSendVoice();
+      voiceBusy = false;
       while (digitalRead(BTN_PTT) == LOW) delay(10);
       lastBlinkCycleMs = millis();
     }
