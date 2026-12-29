@@ -34,8 +34,30 @@
 #include <TJpg_Decoder.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include "esp_camera.h"
 
 #include "jelly_frames.h"
+
+// ── OceanLabz / Freenove ESP32-S3 OV2640 Camera Pin Map (disjoint from I2S/TFT) ──
+#define CAM_PWDN   -1
+#define CAM_RESET  -1
+#define CAM_XCLK   15
+#define CAM_SIOD    4
+#define CAM_SIOC    5
+#define CAM_Y9     16
+#define CAM_Y8     17
+#define CAM_Y7     18
+#define CAM_Y6     12
+#define CAM_Y5     10
+#define CAM_Y4      8
+#define CAM_Y3      9
+#define CAM_Y2     11
+#define CAM_VSYNC   6
+#define CAM_HREF    7
+#define CAM_PCLK   13
+
+bool cameraReady = false;
+bool cameraStreamEnabled = true;
 
 // ── OceanLabz ESP32-S3 Pin Map ────────────────────────────────────────────
 #define MIC_SCK   2
@@ -99,8 +121,27 @@ enum AvatarState {
 AvatarState currentDrawnFrame = (AvatarState)-1;
 uint32_t    lastBlinkCycleMs  = 0;
 
+struct MediaStopMic {
+  bool     capturing    = false;
+  size_t   recorded     = 0;
+  uint32_t tStartMs     = 0;
+  uint32_t lastVoiceMs  = 0;
+  uint32_t activeChunks = 0;
+  uint32_t peakAmp      = 0;
+  uint8_t  streak       = 0;
+  bool     readyToSend  = false;
+  uint32_t lastPollMs   = 0;
+  uint64_t floorSum     = 0;
+  uint32_t floorCount   = 0;
+  uint32_t mediaFloor   = 0;
+};
+
 void drainMicBuffer(uint32_t ms = 260);
 void resetMicAndReady(const String &badge = "");
+void pushPreRoll(const uint8_t *data, size_t n);
+size_t copyPreRollToRecBuf();
+void pollMediaStopMic(MediaStopMic &mm, bool warmup);
+bool checkJellyStopItWithPi(size_t recordedBytes);
 
 // ── Display Helpers ───────────────────────────────────────────────────────
 bool tftJpgCallback(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t *bitmap) {
@@ -163,14 +204,22 @@ void drawNoticeOverlay(const String &title, const String &body, uint16_t color) 
 }
 
 // ── Config & Wi-Fi ────────────────────────────────────────────────────────
+static const char *DEFAULT_WIFI_SSID = "wifi spark 2";
+static const char *DEFAULT_WIFI_PASS = "1122334455";
+
 void loadConfig() {
   prefs.begin("jelly", true);
-  wifiSsid     = prefs.getString("ssid", "");
-  wifiPass     = prefs.getString("pass", "");
+  wifiSsid     = prefs.getString("ssid", DEFAULT_WIFI_SSID);
+  wifiPass     = prefs.getString("pass", DEFAULT_WIFI_PASS);
   baseUrl      = prefs.getString("url", DEFAULT_BASE_URL);
   piAudioMode  = prefs.getBool("pi_audio", true);
   alwaysListen = prefs.getBool("vad", true);
   prefs.end();
+  wifiSsid.trim();
+  if (wifiSsid.length() == 0) {
+    wifiSsid = DEFAULT_WIFI_SSID;
+    wifiPass = DEFAULT_WIFI_PASS;
+  }
   baseUrl.trim();
   if (baseUrl.length() == 0) baseUrl = DEFAULT_BASE_URL;
   while (baseUrl.endsWith("/")) baseUrl.remove(baseUrl.length() - 1);
@@ -195,6 +244,8 @@ bool ensureWiFi(uint32_t timeoutMs = 12000) {
   Serial.printf("[WIFI] Connecting to %s...\n", wifiSsid.c_str());
   showAvatar(AVATAR_THINK, "WiFi Connecting...", ST77XX_YELLOW, true);
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.persistent(true);
   WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
   uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED && (millis() - t0) < timeoutMs) {
@@ -333,65 +384,204 @@ bool readExactBytes(WiFiClient *stream, uint8_t *dst, size_t targetLen, uint32_t
   return true;
 }
 
+bool playPiSpeakerWithLipSync(const String &piPlayPath);
+
+void pollMediaStopMic(MediaStopMic &mm, bool warmup) {
+  if (!alwaysListen || !micReady || !recBuf || mm.readyToSend) return;
+  uint32_t nowMs = millis();
+  if (!mm.capturing && (uint32_t)(nowMs - mm.lastPollMs) < 10) return;
+  mm.lastPollMs = nowMs;
+
+  i2s_chan_handle_t rxChan = i2sMic.rxChan();
+  if (!rxChan) return;
+
+  static uint32_t raw32[240];
+  static int16_t  pcm16[240];
+
+  // Drain ALL ready DMA descriptors (up to 8 x 15ms = 120ms) so zero audio is dropped between 12fps video frames!
+  for (int b = 0; b < 8 && !mm.readyToSend; b++) {
+    size_t bytesRead = 0;
+    if (i2s_channel_read(rxChan, raw32, sizeof(raw32), &bytesRead, 0) != ESP_OK || bytesRead < 4) {
+      break;
+    }
+    size_t samples = min((size_t)(bytesRead / 4), (size_t)240);
+    for (size_t i = 0; i < samples; i++) {
+      pcm16[i] = (int16_t)(raw32[i] >> 16);
+    }
+    const uint8_t *chunk = (const uint8_t *)pcm16;
+    size_t got = samples * sizeof(int16_t);
+    uint32_t amp = chunkAbsMean(chunk, got);
+
+    if (warmup) {
+      pushPreRoll(chunk, got);
+      mm.floorSum += amp;
+      mm.floorCount++;
+      mm.mediaFloor = (uint32_t)(mm.floorSum / mm.floorCount);
+      continue;
+    }
+
+    uint32_t baseGate = max((uint32_t)900, (uint32_t)(vadThreshold * 11 / 10));
+    uint32_t floorEst = mm.mediaFloor > 0 ? mm.mediaFloor : (vadThreshold / 2);
+    uint32_t dynGate  = (uint32_t)(floorEst * 15 / 10 + 300);
+    uint32_t triggerThresh = min((uint32_t)2200, max(baseGate, dynGate));
+
+    if (!mm.capturing) {
+      pushPreRoll(chunk, got);
+      if (amp < triggerThresh) {
+        mm.mediaFloor = mm.mediaFloor ? ((mm.mediaFloor * 31 + amp) / 32) : amp;
+        mm.streak = 0;
+      } else {
+        mm.streak++;
+      }
+      if (mm.streak >= 5) {
+        mm.capturing    = true;
+        mm.recorded     = copyPreRollToRecBuf();
+        mm.tStartMs     = millis();
+        mm.lastVoiceMs  = mm.tStartMs;
+        mm.activeChunks = 1;
+        mm.peakAmp      = amp;
+        if (tftReady) tft.drawFastHLine(0, 0, 160, ST77XX_CYAN);
+        Serial.printf("[MEDIA_STOP] Hearing voice (amp=%u >= %u)...\n", (unsigned)amp, (unsigned)triggerThresh);
+      }
+      continue;
+    }
+
+    size_t capLimit = min(MAX_REC_BYTES, (size_t)70400); // up to ~2.2s ("stop it" / "Jelly stop it")
+    size_t copyN = min(got, capLimit > mm.recorded ? (capLimit - mm.recorded) : 0);
+    if (copyN > 0) {
+      memcpy(recBuf + mm.recorded, chunk, copyN);
+      mm.recorded += copyN;
+    }
+    if (amp > mm.peakAmp) mm.peakAmp = amp;
+    if (amp >= (uint32_t)(triggerThresh * 80 / 100)) mm.activeChunks++;
+    uint32_t silThresh = max((uint32_t)500, (uint32_t)(triggerThresh * 55 / 100));
+    if (amp >= silThresh) mm.lastVoiceMs = millis();
+
+    uint32_t durMs = millis() - mm.tStartMs;
+    if ((millis() - mm.lastVoiceMs >= 400 && durMs >= 420) || mm.recorded >= capLimit) {
+      if (durMs >= 400 && mm.activeChunks >= 4 && mm.peakAmp >= triggerThresh) {
+        mm.readyToSend = true;
+        Serial.printf("[MEDIA_STOP] Captured %u bytes (%ums) -> checking with Pi...\n",
+                      (unsigned)mm.recorded, (unsigned)durMs);
+      } else {
+        mm.capturing = false;
+        mm.recorded  = 0;
+        mm.streak    = 0;
+      }
+    }
+  }
+}
+
+bool checkJellyStopItWithPi(size_t recordedBytes) {
+  if (!recBuf || recordedBytes < (AUDIO_SAMPLE_RATE * 2 * 40 / 100)) return false;
+  if (WiFi.status() != WL_CONNECTED) return false;
+  WiFiClient pC;
+  WiFiClientSecure tC;
+  HTTPClient http;
+  http.setTimeout(10000);
+  http.setReuse(false);
+  String url = baseUrl + "/v1/media/stop_check?sample_rate=" + String(AUDIO_SAMPLE_RATE);
+  if (!beginHttpUrl(http, pC, tC, url)) return false;
+  http.addHeader("Content-Type", "application/octet-stream");
+  http.addHeader("Connection", "close");
+  int code = http.POST(recBuf, recordedBytes);
+  String body = (code == 200) ? http.getString() : "";
+  http.end();
+  tC.stop();
+  pC.stop();
+  if (code != 200) return false;
+  JsonDocument doc;
+  if (deserializeJson(doc, body)) return false;
+  bool shouldStop = doc["stop"] | false;
+  String txt = doc["transcript"] | "";
+  Serial.printf("[MEDIA_STOP] Pi stop=%d transcript='%s'\n", shouldStop ? 1 : 0, txt.c_str());
+  return shouldStop;
+}
+
 void playVideoFromUrl(const String &framesPath) {
   if (!tftReady || !jpgBuf || framesPath.length() == 0 || baseUrl.length() == 0) return;
   while (Serial.available()) Serial.read(); // Discard trailing CR/LF before playback
-  String fullUrl = makeFullUrl(framesPath);
-  if (fullUrl.indexOf("fps=") < 0) {
-    fullUrl += (fullUrl.indexOf('?') >= 0 ? "&fps=12" : "?fps=12");
-  }
-  if (piAudioMode && fullUrl.indexOf("audio=") < 0 && fullUrl.indexOf("demo=") < 0) {
-    fullUrl += "&audio=pi";
-  }
-  Serial.printf("[VIDEO] Streaming frames (hold BOOT or send 'q' to stop): %s\n", fullUrl.c_str());
-  showAvatar(AVATAR_THINK, "LOADING VIDEO...", ST77XX_MAGENTA, true);
 
-  WiFiClient plainClient;
-  WiFiClientSecure tlsClient;
-  HTTPClient http;
-  http.useHTTP10(true); // Critical: avoid chunked HTTP/1.1 headers corrupting binary frame lengths
-  http.setTimeout(30000);
-  http.setReuse(false);
-  if (!beginHttpUrl(http, plainClient, tlsClient, fullUrl)) return;
-  http.addHeader("Connection", "close");
+  int resumeOffsetSec = 0;
+  for (int attempt = 0; attempt < 4; attempt++) {
+    String fullUrl = makeFullUrl(framesPath);
+    if (fullUrl.indexOf("fps=") < 0) {
+      fullUrl += (fullUrl.indexOf('?') >= 0 ? "&fps=12" : "?fps=12");
+    }
+    if (piAudioMode && fullUrl.indexOf("audio=") < 0 && fullUrl.indexOf("demo=") < 0) {
+      fullUrl += "&audio=pi";
+    }
+    if (resumeOffsetSec > 0 && fullUrl.indexOf("start=") < 0 && fullUrl.indexOf("demo=") < 0) {
+      fullUrl += "&start=" + String(resumeOffsetSec);
+    }
+    Serial.printf("[VIDEO] Streaming frames (say 'Jelly stop it', hold BOOT, or send 'q' to stop): %s\n", fullUrl.c_str());
+    showAvatar(AVATAR_THINK, resumeOffsetSec > 0 ? "RESUMING VIDEO..." : "LOADING VIDEO...", ST77XX_MAGENTA, true);
 
-  int code = http.GET();
-  if (code != 200) {
-    Serial.printf("[VIDEO] HTTP %d\n", code);
-    showAvatar(AVATAR_IDLE, "VIDEO ERR " + String(code), ST77XX_RED, true);
+    WiFiClient plainClient;
+    WiFiClientSecure tlsClient;
+    HTTPClient http;
+    http.useHTTP10(true); // Critical: avoid chunked HTTP/1.1 headers corrupting binary frame lengths
+    http.setTimeout(30000);
+    http.setReuse(false);
+    if (!beginHttpUrl(http, plainClient, tlsClient, fullUrl)) return;
+    http.addHeader("Connection", "close");
+
+    int code = http.GET();
+    if (code != 200) {
+      Serial.printf("[VIDEO] HTTP %d\n", code);
+      showAvatar(AVATAR_IDLE, "VIDEO ERR " + String(code), ST77XX_RED, true);
+      http.end();
+      tlsClient.stop();
+      plainClient.stop();
+      return;
+    }
+
+    tft.setRotation(1); // Landscape 160x128 for widescreen video frames
+    tft.fillScreen(ST77XX_BLACK);
+    WiFiClient *stream = http.getStreamPtr();
+    uint32_t framesRendered = 0;
+    MediaStopMic mm;
+    if (micReady) drainMicBuffer(40);
+
+    while (http.connected() || stream->available()) {
+      if (digitalRead(BTN_PTT) == LOW) break;
+      uint8_t hdr[4];
+      uint32_t hdrTimeout = (framesRendered == 0) ? 20000 : 12000;
+      if (!readExactBytes(stream, hdr, 4, hdrTimeout)) break;
+      uint32_t frameLen = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) | ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
+      if (frameLen == 0 || frameLen > MAX_JPG_FRAME_LEN) break;
+      if (!readExactBytes(stream, jpgBuf, frameLen, 12000)) break;
+      pollMediaStopMic(mm, framesRendered < 20);
+      if (mm.readyToSend) break;
+      TJpgDec.drawJpg(0, 0, jpgBuf, frameLen);
+      framesRendered++;
+      pollMediaStopMic(mm, framesRendered < 20);
+      if (mm.readyToSend) break;
+      if ((framesRendered % 60) == 0) {
+        ArduinoOTA.handle();
+      }
+    }
+
     http.end();
     tlsClient.stop();
     plainClient.stop();
-    return;
-  }
+    Serial.printf("[VIDEO] Rendered %u frames.\n", framesRendered);
 
-  tft.setRotation(1); // Landscape 160x128 for widescreen video frames
-  tft.fillScreen(ST77XX_BLACK);
-  WiFiClient *stream = http.getStreamPtr();
-  uint32_t framesRendered = 0;
-
-  while (http.connected() || stream->available()) {
-    if (digitalRead(BTN_PTT) == LOW) break;
-    uint8_t hdr[4];
-    uint32_t hdrTimeout = (framesRendered == 0) ? 20000 : 12000;
-    if (!readExactBytes(stream, hdr, 4, hdrTimeout)) break;
-    uint32_t frameLen = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) | ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
-    if (frameLen == 0 || frameLen > MAX_JPG_FRAME_LEN) break;
-    if (!readExactBytes(stream, jpgBuf, frameLen, 12000)) break;
-    TJpgDec.drawJpg(0, 0, jpgBuf, frameLen);
-    framesRendered++;
-    if ((framesRendered % 60) == 0) {
-      ArduinoOTA.handle();
+    if (mm.readyToSend && mm.recorded > 0) {
+      if (!checkJellyStopItWithPi(mm.recorded) && framesPath.indexOf("demo=") < 0) {
+        resumeOffsetSec += max(1, (int)(framesRendered / 12));
+        continue; // Not "Jelly stop it" -> seamlessly keep playing video
+      }
+    } else if (framesRendered == 0) {
+      showAvatar(AVATAR_IDLE, "VIDEO NO FRAMES", ST77XX_RED, true);
+      delay(900);
     }
-  }
 
-  http.end();
-  tlsClient.stop();
-  plainClient.stop();
-  Serial.printf("[VIDEO] Rendered %u frames.\n", framesRendered);
-  if (framesRendered == 0) {
-    showAvatar(AVATAR_IDLE, "VIDEO NO FRAMES", ST77XX_RED, true);
-    delay(900);
+    if (piAudioMode) {
+      playPiSpeakerWithLipSync("/v1/tts/next_question/play_pi?fps=12");
+    }
+    showAvatar(AVATAR_IDLE, "ASK NEXT QUESTION", ST77XX_GREEN, true);
+    return;
   }
 }
 
@@ -605,6 +795,7 @@ void postVoiceBufferAndRespond(size_t recordedBytes) {
     if (code == 200) {
       WiFiClient *stream = http.getStreamPtr();
       String videoFramesUrl = "";
+      String musicTitle = "";
       String lineBuf = "";
       String doneRoute = "";
       bool sawDone = false;
@@ -658,6 +849,8 @@ void postVoiceBufferAndRespond(size_t recordedBytes) {
             showAvatar(AVATAR_IDLE, rt, ST77XX_GREEN, true);
           } else if (ev == "video") {
             videoFramesUrl = doc["frames_url"] | "";
+          } else if (ev == "music") {
+            musicTitle = doc["title"] | "MUSIC";
           } else if (ev == "done") {
             doneRoute = doc["route"] | "";
             if (doneRoute != "STT_EMPTY") {
@@ -673,6 +866,59 @@ void postVoiceBufferAndRespond(size_t recordedBytes) {
       plainClient.stop();
       if (videoFramesUrl.length() > 0) {
         playVideoFromUrl(videoFramesUrl);
+        resetMicAndReady("ASK NEXT QUESTION");
+      } else if (musicTitle.length() > 0) {
+        Serial.printf("[MUSIC] Playing: %s (say 'Jelly stop it' or hold BOOT to stop)\n", musicTitle.c_str());
+        showAvatar(AVATAR_IDLE, ("PLAY: " + musicTitle).substring(0, 21), ST77XX_MAGENTA, true);
+        MediaStopMic mm;
+        uint32_t musicStartMs = millis();
+        if (micReady) drainMicBuffer(40);
+        while (true) {
+          if (digitalRead(BTN_PTT) == LOW) {
+            delay(25);
+            if (digitalRead(BTN_PTT) == LOW) {
+              WiFiClient pC;
+              WiFiClientSecure tC;
+              HTTPClient sHttp;
+              sHttp.setTimeout(5000);
+              if (beginHttpUrl(sHttp, pC, tC, baseUrl + "/v1/music/stop")) {
+                sHttp.POST("");
+                sHttp.end();
+              }
+              tC.stop();
+              pC.stop();
+              if (piAudioMode) playPiSpeakerWithLipSync("/v1/tts/next_question/play_pi?fps=12");
+              break;
+            }
+          }
+          if (Serial.available()) {
+            int ch = Serial.read();
+            if (ch == 'q' || ch == 'Q' || ch == 's' || ch == 'S') {
+              WiFiClient pC;
+              WiFiClientSecure tC;
+              HTTPClient sHttp;
+              sHttp.setTimeout(5000);
+              if (beginHttpUrl(sHttp, pC, tC, baseUrl + "/v1/music/stop")) {
+                sHttp.POST("");
+                sHttp.end();
+              }
+              tC.stop();
+              pC.stop();
+              if (piAudioMode) playPiSpeakerWithLipSync("/v1/tts/next_question/play_pi?fps=12");
+              break;
+            }
+          }
+          pollMediaStopMic(mm, (millis() - musicStartMs) < 1500);
+          if (mm.readyToSend) {
+            if (checkJellyStopItWithPi(mm.recorded)) {
+              if (piAudioMode) playPiSpeakerWithLipSync("/v1/tts/next_question/play_pi?fps=12");
+              break;
+            }
+            mm = MediaStopMic(); // Not "Jelly stop it" -> reset monitor & keep song playing!
+          }
+          if (WiFi.status() == WL_CONNECTED) ArduinoOTA.handle();
+          delay(15);
+        }
         resetMicAndReady("ASK NEXT QUESTION");
       } else if (doneRoute == "STT_EMPTY") {
         showAvatar(AVATAR_IDLE, "SPEAK CLEARLY", ST77XX_YELLOW, true);
@@ -883,6 +1129,12 @@ void handleSerialLine(String line) {
     Serial.println("[CFG] Hands-free voice listening OFF (use BOOT button)");
   } else if (line == "RECAL_MIC") {
     calibrateMicFloor();
+  } else if (line == "CAM_ON") {
+    cameraStreamEnabled = true;
+    Serial.printf("[CAM] Streaming enabled (cameraReady=%d)\n", cameraReady ? 1 : 0);
+  } else if (line == "CAM_OFF") {
+    cameraStreamEnabled = false;
+    Serial.println("[CAM] Streaming paused");
   } else if (line.startsWith("SET_VAD ")) {
     uint32_t val = (uint32_t)line.substring(8).toInt();
     if (val >= 150 && val <= 6000) {
@@ -900,9 +1152,89 @@ void handleSerialLine(String line) {
                   psramFound() ? 1 : 0,
                   (unsigned)ESP.getFreePsram());
   } else if (line == "HELP") {
-    Serial.println("Commands: SET_WIFI <ssid>|<pass> | SET_URL <url> | AUDIO_PI | AUDIO_ESP | VAD_ON | VAD_OFF | RECAL_MIC | ASK <text> | VIDEO <url|topic> | STATUS");
+    Serial.println("Commands: SET_WIFI <ssid>|<pass> | SET_URL <url> | AUDIO_PI | AUDIO_ESP | VAD_ON | VAD_OFF | CAM_ON | CAM_OFF | RECAL_MIC | ASK <text> | VIDEO <url|topic> | STATUS");
   } else {
     sendTextQuery(line, true);
+  }
+}
+
+// ── Background Camera Upload Task (Tailscale Face Detection Stream; NEVER on TFT) ──
+bool initEsp32Camera() {
+  camera_config_t config;
+  config.ledc_channel = LEDC_CHANNEL_0;
+  config.ledc_timer   = LEDC_TIMER_0;
+  config.pin_d0       = CAM_Y2;
+  config.pin_d1       = CAM_Y3;
+  config.pin_d2       = CAM_Y4;
+  config.pin_d3       = CAM_Y5;
+  config.pin_d4       = CAM_Y6;
+  config.pin_d5       = CAM_Y7;
+  config.pin_d6       = CAM_Y8;
+  config.pin_d7       = CAM_Y9;
+  config.pin_xclk     = CAM_XCLK;
+  config.pin_pclk     = CAM_PCLK;
+  config.pin_vsync    = CAM_VSYNC;
+  config.pin_href     = CAM_HREF;
+  config.pin_sccb_sda = CAM_SIOD;
+  config.pin_sccb_scl = CAM_SIOC;
+  config.pin_pwdn     = CAM_PWDN;
+  config.pin_reset    = CAM_RESET;
+  config.xclk_freq_hz = 20000000;
+  config.frame_size   = FRAMESIZE_QVGA; // 320x240 JPEG — fast upload & face detection
+  config.pixel_format = PIXFORMAT_JPEG;
+  config.grab_mode    = CAMERA_GRAB_LATEST;
+  config.fb_location  = psramFound() ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM;
+  config.jpeg_quality = 18;
+  config.fb_count     = psramFound() ? 2 : 1;
+
+  esp_err_t err = esp_camera_init(&config);
+  if (err != ESP_OK) {
+    Serial.printf("[CAM] init failed: 0x%x (continuing without camera)\n", err);
+    return false;
+  }
+  Serial.println("[CAM] OV2640 ready (QVGA JPEG -> Pi Tailscale stream, TFT unaffected)");
+  return true;
+}
+
+void cameraUploadTask(void *pvParameters) {
+  (void)pvParameters;
+  for (;;) {
+    if (!cameraReady || !cameraStreamEnabled || WiFi.status() != WL_CONNECTED || baseUrl.length() < 8) {
+      vTaskDelay(pdMS_TO_TICKS(500));
+      continue;
+    }
+    camera_fb_t *fb = esp_camera_fb_get();
+    if (!fb) {
+      vTaskDelay(pdMS_TO_TICKS(250));
+      continue;
+    }
+    String url = baseUrl;
+    if (url.endsWith("/")) url.remove(url.length() - 1);
+    url += "/v1/camera/frame";
+
+    HTTPClient http;
+    http.setTimeout(3000);
+    bool began = false;
+    if (url.startsWith("https://")) {
+      WiFiClientSecure client;
+      client.setInsecure();
+      began = http.begin(client, url);
+      if (began) {
+        http.addHeader("Content-Type", "image/jpeg");
+        http.POST(fb->buf, fb->len);
+        http.end();
+      }
+    } else {
+      WiFiClient client;
+      began = http.begin(client, url);
+      if (began) {
+        http.addHeader("Content-Type", "image/jpeg");
+        http.POST(fb->buf, fb->len);
+        http.end();
+      }
+    }
+    esp_camera_fb_return(fb);
+    vTaskDelay(pdMS_TO_TICKS(220)); // ~4 FPS gentle on Wi-Fi / Tailscale
   }
 }
 
@@ -957,6 +1289,10 @@ void setup() {
 
   loadConfig();
   ensureWiFi();
+  cameraReady = initEsp32Camera();
+  if (cameraReady) {
+    xTaskCreatePinnedToCore(cameraUploadTask, "camUpload", 8192, nullptr, 1, nullptr, 0);
+  }
   calibrateMicFloor();
   lastBlinkCycleMs = millis();
   Serial.println("Jelly is hands-free ready! Just speak (or press BOOT / type HELP).");
@@ -965,6 +1301,12 @@ void setup() {
 void loop() {
   if (WiFi.status() == WL_CONNECTED) {
     ArduinoOTA.handle();
+  } else {
+    static uint32_t lastWifiRetryMs = 0;
+    if (millis() - lastWifiRetryMs >= 10000) {
+      lastWifiRetryMs = millis();
+      ensureWiFi(8000);
+    }
   }
   if (Serial.available()) {
     String cmd = Serial.readStringUntil('\n');

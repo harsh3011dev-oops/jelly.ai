@@ -17,13 +17,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from api.camera_vision import CameraVisionManager
 from api.music_plugin import MusicPlugin, detect_music_intent, detect_music_stop_intent
 from api.voice_video import (
     NEXT_QUESTION_PROMPT,
@@ -704,6 +705,121 @@ def create_app(
             from intelligence.context_manager import ConversationContextManager
             orch.context_manager = ConversationContextManager()
         return {"status": "reset", "session_id": req.session_id}
+
+    # ── ESP32-S3 Camera -> Pi Face Detection/Recognition (Tailscale Web Stream; NEVER on TFT) ──
+    app.state.camera = CameraVisionManager()
+
+    def get_camera() -> CameraVisionManager:
+        return app.state.camera
+
+    @app.post("/v1/camera/frame")
+    async def camera_ingest_frame(request: Request) -> Dict[str, Any]:
+        body = await request.body()
+        if not body:
+            raise HTTPException(status_code=400, detail="Empty JPEG frame")
+        return get_camera().ingest_frame(body)
+
+    @app.get("/v1/camera/stream")
+    def camera_mjpeg_stream():
+        return StreamingResponse(
+            get_camera().iter_mjpeg(),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache"},
+        )
+
+    @app.get("/v1/camera/snapshot")
+    def camera_snapshot():
+        return Response(content=get_camera().get_snapshot(), media_type="image/jpeg")
+
+    @app.get("/v1/camera/status")
+    def camera_status() -> Dict[str, Any]:
+        return get_camera().get_status()
+
+    @app.post("/v1/camera/enroll")
+    async def camera_enroll_face(request: Request, name: str = Query(..., min_length=1, max_length=32)) -> Dict[str, Any]:
+        body = await request.body()
+        res = get_camera().enroll_face_bytes(name, body)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=res.get("error", "Enrollment failed"))
+        return res
+
+    @app.get("/", response_class=HTMLResponse)
+    def dashboard_home():
+        return """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Jelly AI — Live Camera & Face Detection</title>
+<style>
+  body{margin:0;background:#0b1019;color:#e8eef7;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;display:flex;flex-direction:column;align-items:center;padding:20px;gap:16px}
+  .wrap{width:100%;max-width:760px;background:#131b29;border:1px solid #243248;border-radius:14px;padding:16px;box-shadow:0 8px 30px rgba(0,0,0,.4)}
+  .top{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap}
+  h1{font-size:1.15rem;margin:0;color:#7dd3fc}
+  .badge{font-size:.78rem;padding:4px 10px;border-radius:999px;background:#1e293b;border:1px solid #334155}
+  .badge.live{background:#063928;border-color:#10b981;color:#6ee7b7}
+  img#cam{width:100%;border-radius:10px;border:1px solid #2a3a52;background:#0d131d;display:block;min-height:240px;object-fit:contain}
+  .stats{display:flex;gap:12px;flex-wrap:wrap;margin-top:12px;font-size:.86rem;color:#cbd5e1}
+  .stat{background:#0f1724;border:1px solid #223047;border-radius:8px;padding:6px 10px}
+  .row{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;align-items:center}
+  button{background:#0ea5e9;color:#fff;border:none;border-radius:8px;padding:8px 12px;font-weight:600;cursor:pointer}
+  button.stop{background:#dc2626}
+  input[type=text]{background:#0f1724;border:1px solid #334155;color:#e8eef7;border-radius:8px;padding:7px 10px;width:150px}
+  .muted{font-size:.76rem;color:#94a3b8;margin-top:8px}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="top">
+      <h1>Jelly AI — Live Camera (Face Detection)</h1>
+      <span id="statusBadge" class="badge">CONNECTING...</span>
+    </div>
+    <img id="cam" src="/v1/camera/stream" alt="Jelly live camera stream" />
+    <div class="stats">
+      <div class="stat">Faces: <strong id="faces">0</strong></div>
+      <div class="stat">FPS: <strong id="fps">0.0</strong></div>
+      <div class="stat">Frames: <strong id="frames">0</strong></div>
+      <div class="stat">Recognized: <strong id="names">—</strong></div>
+    </div>
+    <div class="row">
+      <button class="stop" onclick="stopMedia()">Stop Music/Video</button>
+      <input id="enrollName" type="text" placeholder="Name (e.g. Harsh)" />
+      <input id="enrollFile" type="file" accept="image/*" />
+      <button onclick="enrollFace()">Enroll Face</button>
+    </div>
+    <div id="msg" class="muted">Camera video streams only here on the Tailscale link (never on the 1.8" TFT display).</div>
+  </div>
+<script>
+async function poll(){
+  try{
+    const r = await fetch('/v1/camera/status');
+    const d = await r.json();
+    const b = document.getElementById('statusBadge');
+    b.textContent = d.active ? 'LIVE • FACE DETECT ON' : 'WAITING FOR ESP32 CAM';
+    b.className = 'badge' + (d.active ? ' live' : '');
+    document.getElementById('faces').textContent = d.faces_detected;
+    document.getElementById('fps').textContent = d.fps.toFixed(1);
+    document.getElementById('frames').textContent = d.total_frames;
+    document.getElementById('names').textContent = (d.recognized_names && d.recognized_names.length) ? d.recognized_names.join(', ') : '—';
+  }catch(e){}
+}
+async function stopMedia(){
+  await fetch('/v1/music/stop', {method:'POST'}).catch(()=>{});
+  document.getElementById('msg').textContent = 'Stop command sent.';
+}
+async function enrollFace(){
+  const name = document.getElementById('enrollName').value.trim();
+  const file = document.getElementById('enrollFile').files[0];
+  if(!name || !file){ document.getElementById('msg').textContent = 'Enter name and pick a face photo.'; return; }
+  const buf = await file.arrayBuffer();
+  const r = await fetch('/v1/camera/enroll?name=' + encodeURIComponent(name), {method:'POST', headers:{'Content-Type':'application/octet-stream'}, body:buf});
+  const d = await r.json();
+  document.getElementById('msg').textContent = r.ok ? ('Enrolled ' + d.name + ' (total known: ' + d.known_faces_count + ')') : ('Error: ' + (d.detail || 'failed'));
+}
+poll(); setInterval(poll, 1200);
+</script>
+</body>
+</html>"""
 
     return app
 
