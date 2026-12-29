@@ -78,6 +78,7 @@ bool cameraStreamEnabled = true;
 #define BTN_PTT   0
 
 static constexpr char     DEFAULT_BASE_URL[] = "https://raspberrypi-1.tailc8c1f6.ts.net";
+static constexpr char     DEFAULT_CAM_LAN_URL[] = "http://10.42.0.49:8000/v1/camera/frame";
 static constexpr uint32_t AUDIO_SAMPLE_RATE  = 16000;
 static constexpr size_t   MAX_REC_SECONDS    = 8;
 static constexpr size_t   MAX_REC_BYTES      = AUDIO_SAMPLE_RATE * 2 * MAX_REC_SECONDS;
@@ -94,6 +95,7 @@ Preferences prefs;
 String wifiSsid = "";
 String wifiPass = "";
 String baseUrl  = DEFAULT_BASE_URL;
+String camUrl   = DEFAULT_CAM_LAN_URL;
 
 uint8_t *recBuf     = nullptr;
 uint8_t *preRollBuf = nullptr;
@@ -1135,6 +1137,13 @@ void handleSerialLine(String line) {
   } else if (line == "CAM_OFF") {
     cameraStreamEnabled = false;
     Serial.println("[CAM] Streaming paused");
+  } else if (line.startsWith("SET_CAM_URL ")) {
+    String u = line.substring(12);
+    u.trim();
+    if (u.length() >= 8) {
+      camUrl = u;
+      Serial.printf("[CAM] Upload URL set to: %s\n", camUrl.c_str());
+    }
   } else if (line.startsWith("SET_VAD ")) {
     uint32_t val = (uint32_t)line.substring(8).toInt();
     if (val >= 150 && val <= 6000) {
@@ -1253,9 +1262,9 @@ void cameraUploadTask(void *pvParameters) {
       }
     }
 
-    String url = baseUrl;
+    // Prefer direct local LAN URL (zero TLS / zero Tailscale relay -> 4-8x faster FPS!)
+    String url = camUrl.length() >= 8 ? camUrl : (baseUrl + "/v1/camera/frame");
     if (url.endsWith("/")) url.remove(url.length() - 1);
-    url += "/v1/camera/frame";
 
     if (!connOpen || url != activeUrl) {
       if (connOpen) http.end();
@@ -1270,9 +1279,26 @@ void cameraUploadTask(void *pvParameters) {
       http.addHeader("Content-Type", "image/jpeg");
       code = http.POST(jpgOut, jpgLen);
       if (code <= 0) {
-        // Socket closed/stale — reset so next frame reconnects cleanly
+        // Socket closed/stale — reset and if LAN fails, fall back cleanly to Tailscale baseUrl
         http.end();
         connOpen = false;
+        if (camUrl == activeUrl && baseUrl.length() >= 8) {
+          String fbUrl = baseUrl;
+          if (fbUrl.endsWith("/")) fbUrl.remove(fbUrl.length() - 1);
+          fbUrl += "/v1/camera/frame";
+          activeUrl = fbUrl;
+          connOpen = fbUrl.startsWith("https://")
+                         ? http.begin(tlsClient, fbUrl)
+                         : http.begin(plainClient, fbUrl);
+          if (connOpen) {
+            http.addHeader("Content-Type", "image/jpeg");
+            code = http.POST(jpgOut, jpgLen);
+            if (code <= 0) {
+              http.end();
+              connOpen = false;
+            }
+          }
+        }
       }
     }
 
@@ -1284,7 +1310,7 @@ void cameraUploadTask(void *pvParameters) {
       if (sentOk == 1 || sentOk % 50 == 0) {
         Serial.printf("[CAM] POST ok=%u code=200 len=%u\n", (unsigned)sentOk, (unsigned)jpgLen);
       }
-      vTaskDelay(pdMS_TO_TICKS(15));
+      vTaskDelay(pdMS_TO_TICKS(5));
     } else {
       if (millis() - lastErrLogMs >= 4000) {
         lastErrLogMs = millis();
