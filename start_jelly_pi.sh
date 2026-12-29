@@ -73,9 +73,61 @@ for _ in $(seq 1 45); do
 done
 
 source "${ROOT_DIR}/.venv/bin/activate"
+
+# Ensure OpenCV is installed for live face-detection camera stream (Tailscale web dashboard only; never on TFT)
+if ! python -c "import cv2" >/dev/null 2>&1; then
+  echo "[CAMERA] Installing opencv-python-headless into .venv for live face detection..."
+  pip install --quiet "opencv-python-headless>=4.9.0" || echo "[WARN] Could not install opencv-python-headless; camera stream will relay raw JPEGs."
+fi
+
+# Permanently register systemd boot autostart once (skip if already running inside systemd or INSTALL_AUTOSTART=0)
+if [[ -z "${INVOCATION_ID:-}" && "${INSTALL_AUTOSTART:-1}" == "1" ]] && command -v systemctl >/dev/null 2>&1; then
+  SERVICE_PATH="/etc/systemd/system/jelly.service"
+  if [[ ! -f "${SERVICE_PATH}" ]]; then
+    RUN_USER="${USER:-$(whoami)}"
+    LOG_FILE="${ROOT_DIR}/logs/jelly_autostart.log"
+    echo "[AUTOSTART] Installing boot service ${SERVICE_PATH} (runs automatically on every Pi reboot)..."
+    if sudo -n tee "${SERVICE_PATH}" >/dev/null <<EOF
+[Unit]
+Description=Jelly AI (llama-server Q4_K_M + NOVA API + Camera Face Detection)
+After=network-online.target tailscaled.service sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${RUN_USER}
+WorkingDirectory=${ROOT_DIR}
+Environment=HOME=/home/${RUN_USER}
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/env bash ${ROOT_DIR}/start_jelly_pi.sh
+Restart=always
+RestartSec=5
+StandardOutput=append:${LOG_FILE}
+StandardError=append:${LOG_FILE}
+KillMode=control-group
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    then
+      sudo -n systemctl daemon-reload || true
+      sudo -n systemctl enable jelly.service || true
+      echo "[AUTOSTART] Enabled jelly.service on boot (logs: ${LOG_FILE})."
+    else
+      echo "[AUTOSTART] Run 'bash setup_autostart_pi5.sh' once (needs sudo) to enable boot autostart."
+    fi
+  fi
+fi
+
+# Ensure Tailscale Funnel exposes port 8000 (live camera dashboard + ESP32 endpoints) if available
+if [[ -z "${INVOCATION_ID:-}" && "${ENABLE_FUNNEL:-1}" == "1" ]] && command -v tailscale >/dev/null 2>&1; then
+  bash "${ROOT_DIR}/tailscale_funnel.sh" >/dev/null 2>&1 || true
+fi
+
 cd "${ROOT_DIR}/carrot.webtool"
 export LLM_BACKEND=llama_cpp
 export LLM_BASE_URL="http://127.0.0.1:${PORT_LLM}/v1"
 export TRANSLATION_LAYER_ENABLED=false
-echo "Starting Jelly NOVA API on http://0.0.0.0:${PORT_API} (ESP32 endpoint: POST /v1/chat & /v1/chat/stream)..."
+echo "Starting Jelly NOVA API on http://0.0.0.0:${PORT_API} (Tailscale dashboard: / | Camera: /v1/camera/stream | ESP32: POST /v1/chat & /v1/voice/stream)..."
 exec uvicorn api.server:app --host 0.0.0.0 --port "${PORT_API}"
