@@ -1180,11 +1180,11 @@ bool initEsp32Camera() {
   config.pin_pwdn     = CAM_PWDN;
   config.pin_reset    = CAM_RESET;
   config.xclk_freq_hz = 20000000;
-  config.frame_size   = FRAMESIZE_QVGA; // 320x240 JPEG — fast upload & face detection
-  config.pixel_format = PIXFORMAT_JPEG;
-  config.grab_mode    = CAMERA_GRAB_LATEST;
+  config.frame_size   = FRAMESIZE_QVGA; // 320x240 RGB565 -> software JPEG (100% reliable on OV3660)
+  config.pixel_format = PIXFORMAT_RGB565;
+  config.grab_mode    = CAMERA_GRAB_WHEN_EMPTY;
   config.fb_location  = psramFound() ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM;
-  config.jpeg_quality = 18;
+  config.jpeg_quality = 16;
   config.fb_count     = psramFound() ? 2 : 1;
 
   esp_err_t err = esp_camera_init(&config);
@@ -1192,48 +1192,95 @@ bool initEsp32Camera() {
     Serial.printf("[CAM] init failed: 0x%x (continuing without camera)\n", err);
     return false;
   }
-  Serial.println("[CAM] OV2640 ready (QVGA JPEG -> Pi Tailscale stream, TFT unaffected)");
+  sensor_t *s = esp_camera_sensor_get();
+  if (s) {
+    Serial.printf("[CAM] sensor PID=0x%x VER=0x%x\n", s->id.PID, s->id.VER);
+    if (s->id.PID == OV3660_PID) {
+      s->set_vflip(s, 1);
+      s->set_brightness(s, 1);
+      s->set_saturation(s, -2);
+    }
+    s->set_framesize(s, FRAMESIZE_QVGA);
+  }
+  Serial.println("[CAM] Camera ready (QVGA RGB565->JPEG -> Pi Tailscale stream, TFT unaffected)");
   return true;
 }
 
 void cameraUploadTask(void *pvParameters) {
   (void)pvParameters;
+  uint32_t sentOk = 0;
+  uint32_t attempts = 0;
+  uint32_t lastErrLogMs = 0;
+  Serial.println("[CAM] upload task started");
   for (;;) {
     if (!cameraReady || !cameraStreamEnabled || WiFi.status() != WL_CONNECTED || baseUrl.length() < 8) {
       vTaskDelay(pdMS_TO_TICKS(500));
       continue;
     }
+    attempts++;
+    if (attempts <= 3) Serial.printf("[CAM] attempt %u: calling fb_get...\n", (unsigned)attempts);
     camera_fb_t *fb = esp_camera_fb_get();
-    if (!fb) {
+    if (!fb || fb->len < 200) {
+      if (attempts <= 5 || (millis() - lastErrLogMs >= 4000)) {
+        lastErrLogMs = millis();
+        Serial.printf("[CAM] fb_get empty (fb=%p len=%u)\n", fb, fb ? (unsigned)fb->len : 0);
+      }
+      if (fb) esp_camera_fb_return(fb);
       vTaskDelay(pdMS_TO_TICKS(250));
       continue;
     }
+
+    uint8_t *jpgOut = nullptr;
+    size_t jpgLen = 0;
+    bool ownsJpg = false;
+    if (fb->format == PIXFORMAT_JPEG) {
+      jpgOut = fb->buf;
+      jpgLen = fb->len;
+    } else {
+      if (frame2jpg(fb, 65, &jpgOut, &jpgLen) && jpgOut && jpgLen >= 200) {
+        ownsJpg = true;
+      } else {
+        if (attempts <= 5) Serial.printf("[CAM] frame2jpg failed (fb len=%u fmt=%d)\n", (unsigned)fb->len, (int)fb->format);
+        esp_camera_fb_return(fb);
+        vTaskDelay(pdMS_TO_TICKS(250));
+        continue;
+      }
+    }
+    if (attempts <= 3) Serial.printf("[CAM] attempt %u: got JPEG len=%u, POSTing...\n", (unsigned)attempts, (unsigned)jpgLen);
     String url = baseUrl;
     if (url.endsWith("/")) url.remove(url.length() - 1);
     url += "/v1/camera/frame";
 
     HTTPClient http;
-    http.setTimeout(3000);
-    bool began = false;
+    http.setTimeout(5000);
+    int code = -999;
     if (url.startsWith("https://")) {
       WiFiClientSecure client;
       client.setInsecure();
-      began = http.begin(client, url);
-      if (began) {
+      if (http.begin(client, url)) {
         http.addHeader("Content-Type", "image/jpeg");
-        http.POST(fb->buf, fb->len);
+        code = http.POST(jpgOut, jpgLen);
         http.end();
       }
     } else {
       WiFiClient client;
-      began = http.begin(client, url);
-      if (began) {
+      if (http.begin(client, url)) {
         http.addHeader("Content-Type", "image/jpeg");
-        http.POST(fb->buf, fb->len);
+        code = http.POST(jpgOut, jpgLen);
         http.end();
       }
     }
+    if (ownsJpg && jpgOut) free(jpgOut);
     esp_camera_fb_return(fb);
+    if (code == 200) {
+      sentOk++;
+      if (sentOk == 1 || sentOk % 20 == 0) {
+        Serial.printf("[CAM] POST ok=%u code=200 len=%u\n", (unsigned)sentOk, (unsigned)jpgLen);
+      }
+    } else if (attempts <= 3 || millis() - lastErrLogMs >= 4000) {
+      lastErrLogMs = millis();
+      Serial.printf("[CAM] POST fail code=%d len=%u url=%s\n", code, (unsigned)jpgLen, url.c_str());
+    }
     vTaskDelay(pdMS_TO_TICKS(220)); // ~4 FPS gentle on Wi-Fi / Tailscale
   }
 }
@@ -1287,11 +1334,13 @@ void setup() {
   spkReady = i2sSpk.begin(I2S_MODE_STD, AUDIO_SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO);
   Serial.printf("[SPK] init=%d\n", spkReady ? 1 : 0);
 
+  // Initialize camera BEFORE Wi-Fi/OTA so contiguous internal DMA DRAM is abundant
+  cameraReady = initEsp32Camera();
+
   loadConfig();
   ensureWiFi();
-  cameraReady = initEsp32Camera();
   if (cameraReady) {
-    xTaskCreatePinnedToCore(cameraUploadTask, "camUpload", 8192, nullptr, 1, nullptr, 0);
+    xTaskCreatePinnedToCore(cameraUploadTask, "camUpload", 12288, nullptr, 1, nullptr, 0);
   }
   calibrateMicFloor();
   lastBlinkCycleMs = millis();
