@@ -707,7 +707,7 @@ def create_app(
         return {"status": "reset", "session_id": req.session_id}
 
     # ── ESP32-S3 Camera -> Pi Face Detection/Recognition (Tailscale Web Stream; NEVER on TFT) ──
-    app.state.camera = CameraVisionManager()
+    app.state.camera = CameraVisionManager(detect_every_n=2)
 
     def get_camera() -> CameraVisionManager:
         return app.state.camera

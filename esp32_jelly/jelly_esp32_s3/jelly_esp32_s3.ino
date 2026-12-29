@@ -1209,24 +1209,31 @@ bool initEsp32Camera() {
 void cameraUploadTask(void *pvParameters) {
   (void)pvParameters;
   uint32_t sentOk = 0;
-  uint32_t attempts = 0;
   uint32_t lastErrLogMs = 0;
-  Serial.println("[CAM] upload task started");
+  bool connOpen = false;
+  String activeUrl = "";
+  WiFiClientSecure tlsClient;
+  tlsClient.setInsecure();
+  WiFiClient plainClient;
+  HTTPClient http;
+  http.setReuse(true);
+  http.setTimeout(3500);
+  Serial.println("[CAM] upload task started (keep-alive fast mode)");
+
   for (;;) {
     if (!cameraReady || !cameraStreamEnabled || WiFi.status() != WL_CONNECTED || baseUrl.length() < 8) {
-      vTaskDelay(pdMS_TO_TICKS(500));
+      if (connOpen) {
+        http.end();
+        connOpen = false;
+      }
+      vTaskDelay(pdMS_TO_TICKS(300));
       continue;
     }
-    attempts++;
-    if (attempts <= 3) Serial.printf("[CAM] attempt %u: calling fb_get...\n", (unsigned)attempts);
+
     camera_fb_t *fb = esp_camera_fb_get();
     if (!fb || fb->len < 200) {
-      if (attempts <= 5 || (millis() - lastErrLogMs >= 4000)) {
-        lastErrLogMs = millis();
-        Serial.printf("[CAM] fb_get empty (fb=%p len=%u)\n", fb, fb ? (unsigned)fb->len : 0);
-      }
       if (fb) esp_camera_fb_return(fb);
-      vTaskDelay(pdMS_TO_TICKS(250));
+      vTaskDelay(pdMS_TO_TICKS(20));
       continue;
     }
 
@@ -1237,51 +1244,54 @@ void cameraUploadTask(void *pvParameters) {
       jpgOut = fb->buf;
       jpgLen = fb->len;
     } else {
-      if (frame2jpg(fb, 65, &jpgOut, &jpgLen) && jpgOut && jpgLen >= 200) {
+      if (frame2jpg(fb, 55, &jpgOut, &jpgLen) && jpgOut && jpgLen >= 200) {
         ownsJpg = true;
       } else {
-        if (attempts <= 5) Serial.printf("[CAM] frame2jpg failed (fb len=%u fmt=%d)\n", (unsigned)fb->len, (int)fb->format);
         esp_camera_fb_return(fb);
-        vTaskDelay(pdMS_TO_TICKS(250));
+        vTaskDelay(pdMS_TO_TICKS(20));
         continue;
       }
     }
-    if (attempts <= 3) Serial.printf("[CAM] attempt %u: got JPEG len=%u, POSTing...\n", (unsigned)attempts, (unsigned)jpgLen);
+
     String url = baseUrl;
     if (url.endsWith("/")) url.remove(url.length() - 1);
     url += "/v1/camera/frame";
 
-    HTTPClient http;
-    http.setTimeout(5000);
+    if (!connOpen || url != activeUrl) {
+      if (connOpen) http.end();
+      activeUrl = url;
+      connOpen = url.startsWith("https://")
+                     ? http.begin(tlsClient, url)
+                     : http.begin(plainClient, url);
+    }
+
     int code = -999;
-    if (url.startsWith("https://")) {
-      WiFiClientSecure client;
-      client.setInsecure();
-      if (http.begin(client, url)) {
-        http.addHeader("Content-Type", "image/jpeg");
-        code = http.POST(jpgOut, jpgLen);
+    if (connOpen) {
+      http.addHeader("Content-Type", "image/jpeg");
+      code = http.POST(jpgOut, jpgLen);
+      if (code <= 0) {
+        // Socket closed/stale — reset so next frame reconnects cleanly
         http.end();
-      }
-    } else {
-      WiFiClient client;
-      if (http.begin(client, url)) {
-        http.addHeader("Content-Type", "image/jpeg");
-        code = http.POST(jpgOut, jpgLen);
-        http.end();
+        connOpen = false;
       }
     }
+
     if (ownsJpg && jpgOut) free(jpgOut);
     esp_camera_fb_return(fb);
+
     if (code == 200) {
       sentOk++;
-      if (sentOk == 1 || sentOk % 20 == 0) {
+      if (sentOk == 1 || sentOk % 50 == 0) {
         Serial.printf("[CAM] POST ok=%u code=200 len=%u\n", (unsigned)sentOk, (unsigned)jpgLen);
       }
-    } else if (attempts <= 3 || millis() - lastErrLogMs >= 4000) {
-      lastErrLogMs = millis();
-      Serial.printf("[CAM] POST fail code=%d len=%u url=%s\n", code, (unsigned)jpgLen, url.c_str());
+      vTaskDelay(pdMS_TO_TICKS(15));
+    } else {
+      if (millis() - lastErrLogMs >= 4000) {
+        lastErrLogMs = millis();
+        Serial.printf("[CAM] POST retry code=%d len=%u\n", code, (unsigned)jpgLen);
+      }
+      vTaskDelay(pdMS_TO_TICKS(120));
     }
-    vTaskDelay(pdMS_TO_TICKS(220)); // ~4 FPS gentle on Wi-Fi / Tailscale
   }
 }
 
