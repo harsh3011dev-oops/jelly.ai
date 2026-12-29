@@ -12,6 +12,21 @@ MODEL_PATH="${MODEL_PATH:-${Q4_MODEL_PATH}}"
 PORT_LLM="${LLM_PORT:-8080}"
 PORT_API="${API_PORT:-8000}"
 
+# Auto-free ports 8000 / 8080 from any stale Jelly instance (prevents Errno 98: Address already in use)
+if [[ -z "${INVOCATION_ID:-}" ]]; then
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet jelly.service 2>/dev/null; then
+    echo "[CLEANUP] Stopping running jelly.service before manual start..."
+    sudo -n systemctl stop jelly.service 2>/dev/null || true
+  fi
+fi
+pkill -f "uvicorn api.server:app" 2>/dev/null || true
+pkill -f "${LLAMA_BIN}" 2>/dev/null || true
+if command -v fuser >/dev/null 2>&1; then
+  fuser -k "${PORT_API}/tcp" 2>/dev/null || true
+  fuser -k "${PORT_LLM}/tcp" 2>/dev/null || true
+fi
+sleep 1
+
 if [[ ! -x "${LLAMA_BIN}" ]]; then
   echo "llama-server not found at ${LLAMA_BIN}. Run bash install_pi5.sh first (or set LLAMA_SERVER_BIN)."
   exit 1
